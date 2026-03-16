@@ -91,6 +91,12 @@ class BridgeExtensions:
         "compare_last_two_builds",
         "timing_trend",
         "diagnose_timing_violation",
+        # ov4 additions
+        "wait_synthesis",
+        "wait_implementation",
+        "get_last_timing_summary",
+        "check_timing",
+        "report_methodology",
     }
 
     def __init__(self, paths: Dict[str, Path], config: Dict[str, Any], runtime: Dict[str, Any], send_server):
@@ -140,9 +146,19 @@ class BridgeExtensions:
                 # Keep history write robust even if report snapshot generation fails.
                 pass
 
+    _MAX_SNAPSHOTS = 20
+
     def _store_snapshot(self, label: str, snapshot: Dict[str, Any]) -> None:
         snapshots = self._load_snapshots()
         snapshots[label] = snapshot
+        if len(snapshots) > self._MAX_SNAPSHOTS:
+            # Evict oldest entries by created_at timestamp
+            sorted_labels = sorted(
+                snapshots.keys(),
+                key=lambda k: int(snapshots[k].get("created_at", 0)),
+            )
+            for old_label in sorted_labels[: len(snapshots) - self._MAX_SNAPSHOTS]:
+                del snapshots[old_label]
         self._save_snapshots(snapshots)
 
     def _resolve_snapshot(self, label: str) -> Dict[str, Any]:
@@ -151,20 +167,107 @@ class BridgeExtensions:
             raise ValueError(f"Snapshot not found: {label}")
         return snapshots[label]
 
-    def _ensure_design_open(self) -> None:
+    def _ensure_design_open(self) -> str:
+        """Ensure a design run is open.
+
+        Returns:
+            "" if already open,
+            "opened_impl" if implementation run was opened automatically,
+            "opened_synth" if synthesis run was opened automatically.
+
+        Raises RuntimeError if no run could be opened.
+        """
         state_resp = self.send_server("get_design_state")
         result = state_resp.get("result", {})
         if isinstance(result, str):
             if result in {"implementation", "synthesis", "checkpoint"}:
-                return
+                return ""
         elif isinstance(result, dict) and result.get("design_state") in {"implementation", "synthesis", "checkpoint"}:
-            return
+            return ""
 
-        for candidate in ("open_implementation_run", "open_synthesis_run"):
+        for candidate, tag in (("open_implementation_run", "opened_impl"), ("open_synthesis_run", "opened_synth")):
             resp = self.send_server(candidate, timeout_ms=60000)
             if resp.get("ok"):
-                return
+                return tag
         raise RuntimeError("Failed to open a design run. Run open_implementation_run or open_synthesis_run manually first.")
+
+    def _get_clock_periods(self) -> Dict[str, float]:
+        """Return {clock_name: period_ns} for all clocks in the open design.
+
+        Calls the Tcl get_clocks command and parses the tab-separated result.
+        Returns an empty dict if no design is open or no clocks are defined.
+        """
+        resp = self.send_server("get_clocks")
+        raw = resp.get("result", "")
+        if not raw or raw.startswith("WARNING:"):
+            return {}
+        periods: Dict[str, float] = {}
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if not parts:
+                continue
+            name = parts[0].strip()
+            for field in parts[1:]:
+                if field.startswith("period="):
+                    try:
+                        periods[name] = float(field.split("=", 1)[1])
+                    except ValueError:
+                        pass
+                    break
+        return periods
+
+    @staticmethod
+    def _parse_check_timing(raw: str) -> Dict[str, Any]:
+        """Parse check_timing -return_string output into a structured dict.
+
+        Returns {"checks": {check_name: {"count": int, "description": str}},
+                 "unconstrained_inputs": int, "unconstrained_outputs": int,
+                 "no_clock": int}.
+        """
+        import re as _re
+        checks: Dict[str, Any] = {}
+        current_check: Optional[str] = None
+        for line in raw.splitlines():
+            m = _re.match(r"Checking '([^']+)'\.\.\.", line)
+            if m:
+                current_check = m.group(1)
+                continue
+            if current_check:
+                cm = _re.search(r"There are (\d+) (.+)", line)
+                if cm:
+                    checks[current_check] = {
+                        "count": int(cm.group(1)),
+                        "description": cm.group(2).rstrip("."),
+                    }
+                    current_check = None
+        return {
+            "checks": checks,
+            "no_clock": checks.get("no_clock", {}).get("count", 0),
+            "unconstrained_inputs": checks.get("no_input_delay", {}).get("count", 0),
+            "unconstrained_outputs": checks.get("no_output_delay", {}).get("count", 0),
+            "has_issues": any(v["count"] > 0 for v in checks.values()),
+        }
+
+    @staticmethod
+    def _parse_report_methodology(raw: str) -> Dict[str, Any]:
+        """Parse report_methodology -return_string into structured violation list.
+
+        Returns {"total": int, "by_rule": {rule_id: count}, "violations": [{rule, message}]}.
+        """
+        import re as _re
+        from collections import Counter
+        violations = []
+        # Each violation starts with a rule ID like "TIMING-6" or "PDRC-190"
+        for m in _re.finditer(r"^([A-Z]+-\d+)\s+\[([^\]]+)\]", raw, _re.MULTILINE):
+            violations.append({"rule": m.group(1), "message": m.group(2)})
+        rule_counts = dict(Counter(v["rule"] for v in violations))
+        return {
+            "total": len(violations),
+            "by_rule": rule_counts,
+            "violations": violations[:100],
+        }
 
     def _fetch_raw_reports(self) -> Dict[str, str]:
         self._ensure_design_open()
@@ -293,7 +396,7 @@ class BridgeExtensions:
         exclude_met_paths: bool = True,
         report_file: Optional[str] = None,
     ) -> Dict[str, Any]:
-        self._ensure_design_open()
+        design_opened = self._ensure_design_open()
         raw = self.send_server("report_timing_summary", timeout_ms=60000)["result"]
         if report_file:
             out = Path(report_file).expanduser().resolve()
@@ -303,6 +406,8 @@ class BridgeExtensions:
         result: Dict[str, Any] = {"summary": summary}
         if report_file:
             result["report_file"] = str(Path(report_file).expanduser().resolve())
+        if design_opened:
+            result["design_opened"] = design_opened
         if not summary_only and (not summary.get("timing_met", False) or not exclude_met_paths):
             violation_raw = self.send_server(
                 "report_timing_violations",
@@ -359,8 +464,14 @@ class BridgeExtensions:
 
         if command == "get_timing_violations":
             max_paths = int(args.get("max_paths", 10))
-            self._ensure_design_open()
-            raw = self.send_server("report_timing_violations", {"max_paths": str(max_paths)}, timeout_ms=60000)["result"]
+            design_opened = self._ensure_design_open()
+            # Forward optional clock/path_group filters to the server
+            server_args: Dict[str, Any] = {"max_paths": str(max_paths)}
+            if "clocks" in args:
+                server_args["clocks"] = str(args["clocks"])
+            if "path_groups" in args:
+                server_args["path_groups"] = str(args["path_groups"])
+            raw = self.send_server("report_timing_violations", server_args, timeout_ms=60000)["result"]
             if not raw:
                 raw = self.send_server("report_timing_summary", timeout_ms=60000)["result"]
             violations = self.analyzer.violations_to_dict(
@@ -368,16 +479,38 @@ class BridgeExtensions:
             )
             violations = [item for item in violations if float(item.get("slack", 0.0)) < 0]
             violations = violations[:max_paths]
-            return {"ok": True, "result": {"max_paths": max_paths, "violations": violations}}
+            payload: Dict[str, Any] = {"max_paths": max_paths, "violations": violations}
+            if design_opened:
+                payload["design_opened"] = design_opened
+            return {"ok": True, "result": payload}
 
         if command == "report_timing_by_clock":
             clock = args.get("clock")
             if not clock:
                 raise ValueError("report_timing_by_clock requires args.clock")
             max_paths = int(args.get("max_paths", 10))
-            self._ensure_design_open()
+            design_opened = self._ensure_design_open()
             raw = self.send_server("report_timing_by_clock", {"clock": str(clock), "max_paths": str(max_paths)}, timeout_ms=60000)["result"]
-            return {"ok": True, "result": {"clock": clock, "report": raw}}
+            if args.get("format") == "json":
+                violations = self.analyzer.violations_to_dict(
+                    self.analyzer.parse_timing_violations(raw, max_paths=max_paths)
+                )
+                violations = [v for v in violations if float(v.get("slack", 0.0)) < 0]
+                timing = self.analyzer.timing_to_dict(self.analyzer.parse_timing_summary(raw))
+                clocks_parsed = self.analyzer.clocks_to_dict(self.analyzer.parse_clocks(raw))
+                payload: Dict[str, Any] = {
+                    "clock": clock,
+                    "summary": timing,
+                    "violations": violations,
+                    "clocks": clocks_parsed,
+                }
+                if design_opened:
+                    payload["design_opened"] = design_opened
+                return {"ok": True, "result": payload}
+            result: Dict[str, Any] = {"clock": clock, "report": raw}
+            if design_opened:
+                result["design_opened"] = design_opened
+            return {"ok": True, "result": result}
 
         if command == "generate_all_reports":
             label = str(args.get("label", f"snapshot-{_now()}"))
@@ -476,15 +609,50 @@ class BridgeExtensions:
         if command == "suggest_constraints":
             coverage = self.handle("check_constraint_coverage", {}).get("result", {})
             suggestions: List[str] = []
+
+            # Fetch live clock info to build concrete suggestions
+            clock_periods = self._get_clock_periods()
+
             if not coverage.get("has_primary_clock"):
-                suggestions.append("Add a primary clock with create_clock -period <ns> [get_ports <clk_port>].")
-            if coverage.get("set_input_delay", 0) == 0:
+                # Try to get port names for a more concrete suggestion
+                ports_resp = self.send_server("list_ports", {"direction": "IN"})
+                port_names = [p.strip() for p in str(ports_resp.get("result", "")).splitlines() if p.strip()]
+                clk_candidates = [p for p in port_names if any(kw in p.lower() for kw in ("clk", "clock", "ck"))]
+                if clk_candidates:
+                    example_port = clk_candidates[0]
+                    suggestions.append(
+                        f"Add a primary clock: create_clock -name clk -period 10.0 [get_ports {example_port}]"
+                    )
+                else:
+                    suggestions.append(
+                        "Add a primary clock: create_clock -name clk -period <ns> [get_ports <clk_port>]"
+                    )
+            else:
+                # Check if any clocks lack coverage
+                for clk_name, period in clock_periods.items():
+                    if clk_name not in " ".join(coverage.get("constraints", [])):
+                        # Suggest input/output delays for the clock
+                        if coverage.get("set_input_delay", 0) == 0:
+                            suggestions.append(
+                                f"Add set_input_delay for clock {clk_name} (period={period} ns): "
+                                f"set_input_delay -clock {clk_name} [expr {{{period}*0.45}}] [get_ports <input_ports>]"
+                            )
+                        if coverage.get("set_output_delay", 0) == 0:
+                            suggestions.append(
+                                f"Add set_output_delay for clock {clk_name} (period={period} ns): "
+                                f"set_output_delay -clock {clk_name} [expr {{{period}*0.45}}] [get_ports <output_ports>]"
+                            )
+                        break
+
+            if coverage.get("set_input_delay", 0) == 0 and not any("set_input_delay" in s for s in suggestions):
                 suggestions.append("Add set_input_delay constraints for timing-critical input ports.")
-            if coverage.get("set_output_delay", 0) == 0:
+            if coverage.get("set_output_delay", 0) == 0 and not any("set_output_delay" in s for s in suggestions):
                 suggestions.append("Add set_output_delay constraints for external output interfaces.")
             if coverage.get("set_false_path", 0) == 0:
-                suggestions.append("Review CDC/reset paths and add set_false_path where they are intentionally asynchronous.")
-            return {"ok": True, "result": {"coverage": coverage, "suggestions": suggestions}}
+                suggestions.append(
+                    "Review CDC/reset paths and add set_false_path where they are intentionally asynchronous."
+                )
+            return {"ok": True, "result": {"coverage": coverage, "clocks": clock_periods, "suggestions": suggestions}}
 
         if command == "list_checkpoints":
             info = self.send_server("get_project_info")
@@ -595,16 +763,39 @@ class BridgeExtensions:
             path_type = str(violation.get("path_type", ""))
             source = str(violation.get("source", ""))
             destination = str(violation.get("destination", ""))
-            severity = "critical" if slack < -2.0 else "moderate" if slack < -0.5 else "minor"
+
+            # Severity relative to the clock period of the failing path group.
+            # Falls back to absolute thresholds if clock period is unavailable.
+            clock_periods = self._get_clock_periods()
+            period = clock_periods.get(path_group)
+            if period and period > 0:
+                relative_pct = abs(slack) / period * 100.0
+                if relative_pct > 20.0:
+                    severity = "critical"
+                elif relative_pct > 8.0:
+                    severity = "moderate"
+                else:
+                    severity = "minor"
+                period_note = f" ({relative_pct:.1f}% of {period} ns period)"
+            else:
+                severity = "critical" if slack < -2.0 else "moderate" if slack < -0.5 else "minor"
+                period_note = ""
+
             suggestions = []
             if severity == "critical":
-                suggestions.append(f"Critical violation ({slack:.3f} ns): add pipeline registers to break this long combinational path.")
+                suggestions.append(
+                    f"Critical violation ({slack:.3f} ns{period_note}): add pipeline registers to break this long combinational path."
+                )
                 suggestions.append("Use report_timing to locate the deepest combinational segment and insert registers there.")
             elif severity == "moderate":
-                suggestions.append(f"Moderate violation ({slack:.3f} ns): try improving placement and reducing fanout on the failing path.")
+                suggestions.append(
+                    f"Moderate violation ({slack:.3f} ns{period_note}): try improving placement and reducing fanout on the failing path."
+                )
                 suggestions.append("Consider synthesis strategies such as 'AreaOptimized_high' or 'AlternateRoutability'.")
             else:
-                suggestions.append(f"Minor violation ({slack:.3f} ns): review clock period or add a Pblock to tighten placement.")
+                suggestions.append(
+                    f"Minor violation ({slack:.3f} ns{period_note}): review clock period or add a Pblock to tighten placement."
+                )
             if "hold" in path_type.lower():
                 suggestions.append("Hold violation detected: add delay buffers or check clock skew between source and destination.")
             if source:
@@ -614,13 +805,98 @@ class BridgeExtensions:
             if path_group and path_group not in {"(none)", ""}:
                 suggestions.append(f"Check for excessive fanout or unbalanced CDC paths within clock domain '{path_group}'.")
             improvement_range = "1.0-3.0" if severity == "critical" else "0.5-1.5" if severity == "moderate" else "0.1-0.5"
-            return {"ok": True, "result": {
+            result_payload: Dict[str, Any] = {
                 "severity": severity,
                 "issue": f"Timing violation on path group '{path_group}' ({path_type})",
                 "path": violation,
                 "suggestions": suggestions,
                 "estimated_improvement": f"{improvement_range} ns depending on logic depth and routing.",
-            }}
+            }
+            if period:
+                result_payload["clock_period_ns"] = period
+            return {"ok": True, "result": result_payload}
+
+        # ── ov4: wait_synthesis / wait_implementation (polling) ──────────────────
+        if command in {"wait_synthesis", "wait_implementation"}:
+            poll_interval_ms = int(args.get("poll_interval_ms", 5000))
+            timeout_ms = int(args.get("timeout_ms", 3600000))  # 1-hour safety ceiling
+            status_cmd = (
+                "get_synthesis_status" if command == "wait_synthesis"
+                else "get_implementation_status"
+            )
+            start = time.time()
+            deadline = start + timeout_ms / 1000.0
+            last_status = ""
+            while True:
+                resp = self.send_server(status_cmd)
+                if not resp.get("ok"):
+                    return {"ok": False, "error": resp.get("error", "status check failed")}
+                last_status = str(resp.get("result", ""))
+                done = any(kw in last_status for kw in ("Complete", "Error", "Failed", "Aborted", "assert"))
+                if done:
+                    elapsed = int((time.time() - start) * 1000)
+                    return {"ok": True, "result": last_status, "elapsed_ms": elapsed}
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return {
+                        "ok": False,
+                        "error": f"Timeout after {timeout_ms} ms. Last status: {last_status}",
+                    }
+                time.sleep(min(poll_interval_ms / 1000.0, remaining))
+
+        # ── ov4: get_last_timing_summary (snapshot-based, no Vivado call) ────────
+        if command == "get_last_timing_summary":
+            snapshots = list(self._load_snapshots().values())
+            if not snapshots:
+                return {
+                    "ok": False,
+                    "error": "No snapshots available. Complete an implementation run or call generate_all_reports first.",
+                }
+            snapshots.sort(key=lambda s: int(s.get("created_at", 0)))
+            last = snapshots[-1]
+            return {
+                "ok": True,
+                "result": {
+                    "label": last.get("label"),
+                    "created_at": last.get("created_at"),
+                    "timing": last.get("timing", {}),
+                    "clocks": last.get("clocks", []),
+                },
+            }
+
+        # ── ov4: check_timing ─────────────────────────────────────────────────────
+        if command == "check_timing":
+            design_opened = self._ensure_design_open()
+            resp = self.send_server("check_timing", timeout_ms=30000)
+            if not resp.get("ok"):
+                return resp
+            raw = str(resp.get("result", ""))
+            if args.get("format") == "json":
+                parsed = self._parse_check_timing(raw)
+                if design_opened:
+                    parsed["design_opened"] = design_opened
+                return {"ok": True, "result": parsed}
+            result: Dict[str, Any] = {"report": raw}
+            if design_opened:
+                result["design_opened"] = design_opened
+            return {"ok": True, "result": result}
+
+        # ── ov4: report_methodology ───────────────────────────────────────────────
+        if command == "report_methodology":
+            design_opened = self._ensure_design_open()
+            resp = self.send_server("report_methodology", timeout_ms=60000)
+            if not resp.get("ok"):
+                return resp
+            raw = str(resp.get("result", ""))
+            if args.get("format") == "json":
+                parsed = self._parse_report_methodology(raw)
+                if design_opened:
+                    parsed["design_opened"] = design_opened
+                return {"ok": True, "result": parsed}
+            result2: Dict[str, Any] = {"report": raw}
+            if design_opened:
+                result2["design_opened"] = design_opened
+            return {"ok": True, "result": result2}
 
         raise ValueError(f"Unsupported local command: {command}")
 

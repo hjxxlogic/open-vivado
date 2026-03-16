@@ -18,18 +18,26 @@ namespace eval ::open_vivado {
         synth_design
         launch_runs
         wait_on_run
+        reset_run
         open_run
         report_timing
         report_timing_summary
         report_utilization
         report_drc
         report_power
+        report_methodology
+        check_timing
         write_bitstream
         write_checkpoint
         read_checkpoint
         read_verilog
         read_vhdl
         read_xdc
+        get_property
+        set_property
+        get_runs
+        get_ports
+        write_hw_platform
     }
 }
 
@@ -220,6 +228,9 @@ proc ::open_vivado::dispatch_safe {command args_text} {
         "get_clocks" {
             set clocks [get_clocks -quiet]
             if {[llength $clocks] == 0} {
+                if {[current_project -quiet] ne ""} {
+                    return "WARNING: No clocks found. Ensure a run is open: try open_implementation_run or open_synthesis_run first."
+                }
                 return ""
             }
             set lines {}
@@ -346,12 +357,40 @@ proc ::open_vivado::dispatch_safe {command args_text} {
         }
         "report_timing_violations" {
             set args [::open_vivado::parse_json_args $args_text]
-            if {[dict exists $args max_paths]} {
-                set max_paths [dict get $args max_paths]
-            } else {
-                set max_paths 10
+            set max_paths [expr {[dict exists $args max_paths] ? [dict get $args max_paths] : 10}]
+
+            # Build option list incrementally
+            set opts [list -return_string -max_paths $max_paths -slack_lesser_than 0]
+
+            # Clock filter: comma/space-separated clock names
+            if {[dict exists $args clocks]} {
+                set clk_names {}
+                foreach c [split [dict get $args clocks] ","] {
+                    set c [string trim $c]
+                    if {$c ne ""} { lappend clk_names $c }
+                }
+                if {[llength $clk_names] > 0} {
+                    set clk_objs [get_clocks -quiet $clk_names]
+                    if {[llength $clk_objs] > 0} {
+                        lappend opts -from [all_registers -clock $clk_objs]
+                        lappend opts -to   [all_registers -clock $clk_objs]
+                    }
+                }
             }
-            set report [report_timing -return_string -max_paths $max_paths -slack_lesser_than 0]
+
+            # Path group filter: comma/space-separated group names
+            if {[dict exists $args path_groups]} {
+                set pg_names {}
+                foreach g [split [dict get $args path_groups] ","] {
+                    set g [string trim $g]
+                    if {$g ne ""} { lappend pg_names $g }
+                }
+                if {[llength $pg_names] > 0} {
+                    lappend opts -path_group $pg_names
+                }
+            }
+
+            set report [eval report_timing $opts]
             return $report
         }
         "report_timing_by_clock" {
@@ -405,6 +444,84 @@ proc ::open_vivado::dispatch_safe {command args_text} {
             set file [dict get $args file]
             read_checkpoint $file
             return "Checkpoint loaded: $file"
+        }
+        "get_run_property" {
+            set args [::open_vivado::parse_json_args $args_text]
+            if {![dict exists $args property]} {
+                error "Missing required parameter: property"
+            }
+            set prop [dict get $args property]
+            set run_name [expr {[dict exists $args run] ? [dict get $args run] : "impl_1"}]
+            set run_obj [get_runs -quiet $run_name]
+            if {[llength $run_obj] == 0} {
+                error "Run not found: $run_name"
+            }
+            set val [get_property $prop $run_obj]
+            return "$val"
+        }
+        "set_run_property" {
+            set args [::open_vivado::parse_json_args $args_text]
+            if {![dict exists $args property]} {
+                error "Missing required parameter: property"
+            }
+            if {![dict exists $args value]} {
+                error "Missing required parameter: value"
+            }
+            set prop  [dict get $args property]
+            set value [dict get $args value]
+            set run_name [expr {[dict exists $args run] ? [dict get $args run] : "impl_1"}]
+            set run_obj [get_runs -quiet $run_name]
+            if {[llength $run_obj] == 0} {
+                error "Run not found: $run_name"
+            }
+            set_property $prop $value $run_obj
+            return "Set $run_name/$prop = $value"
+        }
+        "export_hardware" {
+            set args [::open_vivado::parse_json_args $args_text]
+            if {![dict exists $args file]} {
+                error "Missing required parameter: file"
+            }
+            set output_file [dict get $args file]
+            set include_bit [expr {[dict exists $args bitstream] && [dict get $args bitstream] eq "true"}]
+            if {$include_bit} {
+                write_hw_platform -fixed -include_bit -force $output_file
+            } else {
+                write_hw_platform -fixed -force $output_file
+            }
+            return "Hardware platform exported to: $output_file"
+        }
+        "reset_run" {
+            set args [::open_vivado::parse_json_args $args_text]
+            set run_name [expr {[dict exists $args run] ? [dict get $args run] : "impl_1"}]
+            set run_obj [get_runs -quiet $run_name]
+            if {[llength $run_obj] == 0} {
+                error "Run not found: $run_name"
+            }
+            reset_run $run_obj
+            return "Run reset: $run_name"
+        }
+        "check_timing" {
+            set report [check_timing -return_string]
+            return $report
+        }
+        "report_methodology" {
+            set args [::open_vivado::parse_json_args $args_text]
+            set report [report_methodology -return_string]
+            return $report
+        }
+        "list_ports" {
+            set args [::open_vivado::parse_json_args $args_text]
+            set direction ""
+            if {[dict exists $args direction]} {
+                set direction [string toupper [dict get $args direction]]
+            }
+            if {$direction eq "" || $direction eq "ALL"} {
+                set ports [get_ports -quiet]
+            } else {
+                set ports [get_ports -quiet -filter "DIRECTION == $direction"]
+            }
+            return [join $ports "\n"]
         }
         default {
             error "unknown safe command '$command'"

@@ -104,10 +104,10 @@ def cmd_start(args: argparse.Namespace) -> int:
                 return 0
             print(json.dumps({
                 "ok": False,
-                "error": "Bridge start locked: an existing Vivado bridge process is still running.",
+                "error": "Bridge start locked: an existing Vivado bridge process is still running. Use 'stop' or 'restart'.",
                 "lock": lock,
             }, indent=2))
-            return 3
+            return 4
         _clear_lock(paths)
 
     if runtime.get("pid") and _is_pid_alive(int(runtime["pid"])):
@@ -321,6 +321,33 @@ def cmd_stop(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_restart(args: argparse.Namespace) -> int:
+    """Stop any running/stale bridge, clear locks, then start fresh.
+
+    Accepts the same options as 'start' (--vivado-bin, --port, --timeout-ms, --unsafe).
+    Exit codes mirror 'start': 0 = ready, 3 = started but socket not yet ready.
+    """
+    paths, _config, runtime = _load_context(args)
+
+    # Terminate the running process if alive
+    if runtime:
+        pid = int(runtime.get("pid", 0))
+        if pid and _is_pid_alive(pid):
+            append_log(paths, f"restart: stopping PID {pid}")
+            try:
+                os.kill(pid, signal.SIGTERM)
+                time.sleep(1.0)
+                if _is_pid_alive(pid):
+                    os.kill(pid, signal.SIGKILL)
+            except OSError as exc:
+                append_log(paths, f"restart: warning – could not stop PID {pid}: {exc}")
+
+    clear_runtime(paths)
+    _clear_lock(paths)
+    append_log(paths, "restart: old state cleared, starting fresh")
+    return cmd_start(args)
+
+
 def cmd_unlock(args: argparse.Namespace) -> int:
     paths, _config, runtime = _load_context(args)
     lock = _read_lock(paths)
@@ -353,18 +380,30 @@ def cmd_unlock(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_start_options(p: argparse.ArgumentParser) -> None:
+    """Attach Vivado start/restart options to a subparser."""
+    p.add_argument("--vivado-bin", default=None, help="Explicit Vivado executable path")
+    p.add_argument("--python-bin", default=None, help="Windows only: explicit Vivado Python path")
+    p.add_argument("--port", type=int, default=None, help="Socket port override")
+    p.add_argument("--timeout-ms", type=int, default=None, help="Startup wait timeout")
+    p.add_argument("--unsafe", action="store_true", help="Enable unsafe eval mode")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="open-vivado bridge controller")
     parser.add_argument("--config-dir", default=None, help="Config dir, default ~/.config/open-vivado")
     sub = parser.add_subparsers(dest="subcmd", required=True)
 
     p_start = sub.add_parser("start", help="Launch Vivado with socket server init script")
-    p_start.add_argument("--vivado-bin", default=None, help="Explicit Vivado executable path")
-    p_start.add_argument("--python-bin", default=None, help="Windows only: explicit Vivado Python path")
-    p_start.add_argument("--port", type=int, default=None, help="Socket port override")
-    p_start.add_argument("--timeout-ms", type=int, default=None, help="Startup wait timeout")
-    p_start.add_argument("--unsafe", action="store_true", help="Enable unsafe eval mode")
+    _add_start_options(p_start)
     p_start.set_defaults(func=cmd_start)
+
+    p_restart = sub.add_parser(
+        "restart",
+        help="Stop any running/stale bridge and start a fresh one (same options as start)",
+    )
+    _add_start_options(p_restart)
+    p_restart.set_defaults(func=cmd_restart)
 
     p_status = sub.add_parser("status", help="Show runtime status")
     p_status.set_defaults(func=cmd_status)

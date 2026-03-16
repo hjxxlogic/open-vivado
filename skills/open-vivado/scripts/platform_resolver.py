@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import platform
 import re
+import sys
 from pathlib import Path
 from typing import Iterable
 
@@ -16,6 +17,65 @@ class ResolutionError(RuntimeError):
 
 def is_windows() -> bool:
     return platform.system().lower().startswith("win")
+
+
+def is_wsl() -> bool:
+    """Return True when running inside Windows Subsystem for Linux."""
+    if is_windows():
+        return False
+    try:
+        uname = Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+        return "microsoft" in uname or "wsl" in uname
+    except OSError:
+        return False
+
+
+def _is_wsl_windows_path(path: Path) -> bool:
+    """Return True if *path* is a Windows drive mounted under WSL (e.g. /mnt/c/...)."""
+    parts = path.parts
+    # Matches /mnt/<single-letter>/...
+    return len(parts) >= 3 and parts[0] == "/" and parts[1] == "mnt" and len(parts[2]) == 1 and parts[2].isalpha()
+
+
+def _is_windows_drive_path(path_str: str) -> bool:
+    """Return True if the string looks like a Windows absolute path (C:\\... or C:/...)."""
+    return bool(re.match(r"^[A-Za-z]:[/\\]", path_str))
+
+
+def _path_os_mismatch(path: Path) -> str | None:
+    """Return a human-readable mismatch reason if *path* belongs to a different OS, else None.
+
+    Checks performed:
+    - Linux/WSL process receiving a WSL-mounted Windows path (/mnt/<drive>/...)
+    - Linux/WSL process receiving a Windows drive-letter path (C:\\...)
+    - Windows process receiving a Unix-rooted path (/opt/...) that cannot exist on Windows
+    """
+    if not is_windows():
+        # Running on Linux or WSL
+        if _is_wsl_windows_path(path):
+            return (
+                f"Path '{path}' is a Windows drive mount (/mnt/<drive>/...). "
+                "It points to a Windows executable that cannot run on Linux. "
+                "Set XILINX_VIVADO to a native Linux path or use --vivado-bin."
+            )
+        if _is_windows_drive_path(str(path)):
+            return (
+                f"Path '{path}' uses a Windows drive letter but the current OS is Linux. "
+                "Set XILINX_VIVADO to a native Linux path or use --vivado-bin."
+            )
+    else:
+        # Running on Windows
+        raw = str(path)
+        if raw.startswith("/") and not raw.startswith("//"):
+            return (
+                f"Path '{path}' looks like a Unix path but the current OS is Windows. "
+                "Set XILINX_VIVADO to a Windows path (e.g. C:\\Xilinx\\Vivado\\2024.2)."
+            )
+    return None
+
+
+def _warn(msg: str) -> None:
+    print(f"WARNING: {msg}", file=sys.stderr, flush=True)
 
 
 def _version_key(path: Path) -> tuple:
@@ -30,18 +90,19 @@ def _existing(candidates: Iterable[Path]) -> list[Path]:
 
 
 def _is_executable(path: Path) -> bool:
-    """Check if a file is executable."""
+    """Check if a file is executable on the current OS."""
     if is_windows():
-        # On Windows, check for .bat or .exe extension
         return path.suffix.lower() in [".bat", ".exe", ""]
     else:
-        # On Linux, check execute permission
         return os.access(path, os.X_OK)
 
 
 def resolve_vivado_bin(override: str | None = None) -> Path:
     if override:
         path = Path(override).expanduser().resolve()
+        mismatch = _path_os_mismatch(path)
+        if mismatch:
+            _warn(mismatch)
         if not path.exists():
             raise ResolutionError(f"Vivado binary not found: {path}")
         if not _is_executable(path):
@@ -49,10 +110,14 @@ def resolve_vivado_bin(override: str | None = None) -> Path:
         return path
 
     env_root = os.getenv("XILINX_VIVADO")
+
     if is_windows():
         if not env_root:
             raise ResolutionError("Windows requires XILINX_VIVADO to locate Vivado.")
         root = Path(env_root).expanduser()
+        mismatch = _path_os_mismatch(root)
+        if mismatch:
+            raise ResolutionError(f"XILINX_VIVADO OS mismatch: {mismatch}")
         candidates = _existing([root / "bin" / "vivado.bat", root / "bin" / "vivado"])
         if not candidates:
             raise ResolutionError(
@@ -63,18 +128,26 @@ def resolve_vivado_bin(override: str | None = None) -> Path:
             raise ResolutionError(f"Vivado binary is not executable: {vivado_path}")
         return vivado_path
 
+    # Linux / WSL
     if env_root:
         root = Path(env_root).expanduser()
-        env_bin = root / "bin" / "vivado"
-        if not env_bin.exists():
-            raise ResolutionError(
-                f"XILINX_VIVADO is set but {env_bin} was not found."
+        mismatch = _path_os_mismatch(root)
+        if mismatch:
+            _warn(
+                f"Ignoring XILINX_VIVADO due to OS mismatch: {mismatch} "
+                "Falling back to filesystem scan."
             )
-        if not _is_executable(env_bin):
-            raise ResolutionError(
-                f"XILINX_VIVADO points to non-executable file: {env_bin}"
-            )
-        return env_bin.resolve()
+        else:
+            env_bin = root / "bin" / "vivado"
+            if not env_bin.exists():
+                raise ResolutionError(
+                    f"XILINX_VIVADO is set but {env_bin} was not found."
+                )
+            if not _is_executable(env_bin):
+                raise ResolutionError(
+                    f"XILINX_VIVADO points to non-executable file: {env_bin}"
+                )
+            return env_bin.resolve()
 
     # Linux fallback: scan /opt with multiple patterns.
     candidates = _existing(
@@ -85,9 +158,8 @@ def resolve_vivado_bin(override: str | None = None) -> Path:
     )
     if not candidates:
         raise ResolutionError(
-            "Could not find Vivado. Set XILINX_VIVADO or pass --vivado-bin."
+            "Could not find Vivado. Set XILINX_VIVADO to a native Linux path or pass --vivado-bin."
         )
-    # Filter for executable files
     executable_candidates = [c for c in candidates if _is_executable(c)]
     if not executable_candidates:
         raise ResolutionError(

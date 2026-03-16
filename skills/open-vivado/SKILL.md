@@ -10,6 +10,7 @@ Use this skill for command-line Vivado automation through the local bridge.
 ## CLI entrypoints
 
 - `python3 skills/open-vivado/scripts/bridge.py start`
+- `python3 skills/open-vivado/scripts/bridge.py restart`
 - `python3 skills/open-vivado/scripts/bridge.py status`
 - `python3 skills/open-vivado/scripts/bridge.py send --command <name> [--args '<json>'] [--timeout-ms <ms>]`
 - `python3 skills/open-vivado/scripts/bridge.py stop`
@@ -32,6 +33,24 @@ Options:
 - `--timeout-ms <int>`: startup wait timeout in milliseconds.
 - `--unsafe`: enable unsafe Tcl mode. Do not use unless raw Tcl execution is required.
 - `--config-dir <path>`: override config directory. Default is `~/.config/open-vivado`.
+
+Exit codes: `0` = ready, `3` = started but socket not yet ready, `4` = lock conflict (another bridge is running).
+
+**WSL note:** if `XILINX_VIVADO` points to a Windows-mounted path (`/mnt/c/…`), the bridge automatically ignores it and falls back to scanning `/opt` for a native Linux Vivado. Pass `--vivado-bin` explicitly to override.
+
+### `restart`
+
+Command:
+
+```bash
+python3 skills/open-vivado/scripts/bridge.py restart [options]
+```
+
+Behavior:
+
+- Stops any running or stale bridge process, clears all locks, then starts a fresh bridge.
+- Accepts the same options as `start` (`--vivado-bin`, `--port`, `--timeout-ms`, `--unsafe`).
+- Use instead of the manual `stop` → `unlock` → `start` sequence.
 
 ### `status`
 
@@ -120,17 +139,21 @@ Behavior:
    ```bash
    python3 skills/open-vivado/scripts/bridge.py send --command launch_synthesis \
      --args '{"jobs":"4"}' --timeout-ms 120000
-   python3 skills/open-vivado/scripts/bridge.py send --command wait_synthesis --timeout-ms 300000
+   python3 skills/open-vivado/scripts/bridge.py send --command wait_synthesis \
+     --args '{"poll_interval_ms":"5000"}' --timeout-ms 3600000
    python3 skills/open-vivado/scripts/bridge.py send --command launch_implementation \
      --args '{"jobs":"4"}' --timeout-ms 120000
-   python3 skills/open-vivado/scripts/bridge.py send --command wait_implementation --timeout-ms 300000
+   python3 skills/open-vivado/scripts/bridge.py send --command wait_implementation \
+     --args '{"poll_interval_ms":"5000"}' --timeout-ms 3600000
    python3 skills/open-vivado/scripts/bridge.py send --command generate_bitstream \
      --args '{"jobs":"4"}' --timeout-ms 300000
    ```
 5. Query reports or state as needed:
    ```bash
    python3 skills/open-vivado/scripts/bridge.py send --command report_utilization
-   python3 skills/open-vivado/scripts/bridge.py send --command report_timing_summary
+   python3 skills/open-vivado/scripts/bridge.py send --command get_timing_summary
+   python3 skills/open-vivado/scripts/bridge.py send --command check_timing \
+     --args '{"format":"json"}'
    python3 skills/open-vivado/scripts/bridge.py send --command report_drc
    python3 skills/open-vivado/scripts/bridge.py status
    ```
@@ -152,14 +175,16 @@ Use incremental compilation to speed up re-runs after small RTL changes:
    ```bash
    python3 skills/open-vivado/scripts/bridge.py send --command launch_synthesis \
      --args '{"jobs":"4","incremental":"true"}' --timeout-ms 120000
-   python3 skills/open-vivado/scripts/bridge.py send --command wait_synthesis --timeout-ms 300000
+   python3 skills/open-vivado/scripts/bridge.py send --command wait_synthesis \
+     --args '{"poll_interval_ms":"5000"}' --timeout-ms 3600000
    ```
 3. Launch incremental implementation with the reference checkpoint:
    ```bash
    python3 skills/open-vivado/scripts/bridge.py send --command launch_implementation \
      --args '{"jobs":"4","incremental":"true","reference_checkpoint":"/path/to/reference.dcp"}' \
      --timeout-ms 120000
-   python3 skills/open-vivado/scripts/bridge.py send --command wait_implementation --timeout-ms 300000
+   python3 skills/open-vivado/scripts/bridge.py send --command wait_implementation \
+     --args '{"poll_interval_ms":"5000"}' --timeout-ms 3600000
    ```
 4. Compare results against the baseline:
    ```bash
@@ -265,6 +290,18 @@ python3 skills/open-vivado/scripts/bridge.py send --command set_top_module \
 - Parameters: none.
 - Returns newline-separated constraint file paths from `constrs_1`.
 
+#### `list_ports`
+
+- Optional JSON fields:
+  - `direction`: filter by port direction: `IN`, `OUT`, `INOUT`, or `all` (default).
+- Returns newline-separated port names.
+- Example:
+
+```bash
+python3 skills/open-vivado/scripts/bridge.py send --command list_ports \
+  --args '{"direction":"IN"}'
+```
+
 ### Build commands
 
 #### `launch_synthesis`
@@ -280,9 +317,17 @@ python3 skills/open-vivado/scripts/bridge.py send --command launch_synthesis \
 
 #### `wait_synthesis`
 
-- Parameters: none.
-- Waits for `synth_1` to finish.
-- Returns run status and progress.
+- Polls `synth_1` status until completion. Does **not** block the Tcl event loop.
+- Optional JSON fields:
+  - `poll_interval_ms`: polling interval in milliseconds. Default is `5000`.
+  - `timeout_ms`: hard timeout ceiling in milliseconds. Default is `3600000` (1 hour).
+- Returns run status string on completion. Returns an error if the timeout is exceeded.
+- Example:
+
+```bash
+python3 skills/open-vivado/scripts/bridge.py send --command wait_synthesis \
+  --args '{"poll_interval_ms":"3000"}' --timeout-ms 3600000
+```
 
 #### `get_synthesis_status`
 
@@ -293,6 +338,18 @@ python3 skills/open-vivado/scripts/bridge.py send --command launch_synthesis \
 
 - Parameters: none.
 - Opens `synth_1` results in Vivado.
+
+#### `reset_run`
+
+- Resets a synthesis or implementation run so it can be re-executed.
+- Optional JSON fields:
+  - `run`: run name to reset. Default is `impl_1`.
+- Example:
+
+```bash
+python3 skills/open-vivado/scripts/bridge.py send --command reset_run \
+  --args '{"run":"synth_1"}'
+```
 
 #### `launch_implementation`
 
@@ -307,9 +364,17 @@ python3 skills/open-vivado/scripts/bridge.py send --command launch_implementatio
 
 #### `wait_implementation`
 
-- Parameters: none.
-- Waits for `impl_1` to finish.
-- Returns run status and progress.
+- Polls `impl_1` status until completion. Does **not** block the Tcl event loop.
+- Optional JSON fields:
+  - `poll_interval_ms`: polling interval in milliseconds. Default is `5000`.
+  - `timeout_ms`: hard timeout ceiling in milliseconds. Default is `3600000` (1 hour).
+- Returns run status string on completion. Returns an error if the timeout is exceeded.
+- Example:
+
+```bash
+python3 skills/open-vivado/scripts/bridge.py send --command wait_implementation \
+  --args '{"poll_interval_ms":"5000"}' --timeout-ms 3600000
+```
 
 #### `get_implementation_status`
 
@@ -320,6 +385,42 @@ python3 skills/open-vivado/scripts/bridge.py send --command launch_implementatio
 
 - Parameters: none.
 - Opens `impl_1` results in Vivado.
+
+### Run property commands
+
+#### `get_run_property`
+
+- Required JSON fields:
+  - `property`: property name, for example `STATUS`, `STRATEGY`, `STEPS.PHYS_OPT_DESIGN.IS_ENABLED`.
+- Optional JSON fields:
+  - `run`: run name. Default is `impl_1`.
+- Returns the property value as a string.
+- Example:
+
+```bash
+python3 skills/open-vivado/scripts/bridge.py send --command get_run_property \
+  --args '{"property":"STRATEGY","run":"impl_1"}'
+```
+
+#### `set_run_property`
+
+- Required JSON fields:
+  - `property`: property name.
+  - `value`: new property value.
+- Optional JSON fields:
+  - `run`: run name. Default is `impl_1`.
+- Commonly used properties:
+  - `STRATEGY`: synthesis/implementation strategy name.
+  - `STEPS.PHYS_OPT_DESIGN.IS_ENABLED`: enable physical optimization (`1`/`0`).
+  - `STEPS.PLACE_DESIGN.ARGS.DIRECTIVE`: placement directive.
+  - `STEPS.ROUTE_DESIGN.ARGS.DIRECTIVE`: routing directive.
+  - `INCREMENTAL_CHECKPOINT`: path to reference checkpoint for incremental implementation.
+- Example:
+
+```bash
+python3 skills/open-vivado/scripts/bridge.py send --command set_run_property \
+  --args '{"property":"STEPS.PHYS_OPT_DESIGN.IS_ENABLED","value":"1","run":"impl_1"}'
+```
 
 ### Report commands
 
@@ -357,17 +458,73 @@ python3 skills/open-vivado/scripts/bridge.py send --command launch_implementatio
 - Parameters: none.
 - Returns the raw `report_drc` text.
 
+#### `check_timing`
+
+- Runs Vivado's `check_timing` to identify unconstrained clocks, inputs without delay, outputs without delay, and other timing issues.
+- Optional JSON fields:
+  - `format`: set to `json` to return a structured dict instead of raw text.
+- Structured output fields (`format=json`):
+  - `checks`: `{check_name: {count, description}}` for each check category.
+  - `no_clock`: count of register pins with no clock.
+  - `unconstrained_inputs`: count of input ports with no input delay.
+  - `unconstrained_outputs`: count of output ports with no output delay.
+  - `has_issues`: `true` if any check has a non-zero count.
+- Example:
+
+```bash
+python3 skills/open-vivado/scripts/bridge.py send --command check_timing \
+  --args '{"format":"json"}'
+```
+
+#### `report_methodology`
+
+- Runs Vivado's `report_methodology` to surface methodology rule violations (timing, CDC, power).
+- Optional JSON fields:
+  - `format`: set to `json` to return a structured dict instead of raw text.
+- Structured output fields (`format=json`):
+  - `total`: total number of violations found.
+  - `by_rule`: `{rule_id: count}` mapping.
+  - `violations`: list of `{rule, message}` objects (up to 100).
+- Example:
+
+```bash
+python3 skills/open-vivado/scripts/bridge.py send --command report_methodology \
+  --args '{"format":"json"}'
+```
+
 #### `get_timing_summary`
 
 - Parameters: none.
-- Returns compact parsed timing data:
+- Returns compact parsed timing data without re-running a full report:
   - No violation: returns `summary` only.
   - Violation exists: returns `summary` plus `violations` paths.
+- If a run had to be opened automatically, the result includes `design_opened`.
+
+#### `get_last_timing_summary`
+
+- Parameters: none.
+- Returns timing data from the most recently stored snapshot **without calling Vivado**.
+- Useful for automation that needs WNS/TNS/failing-endpoints after a completed build without re-running parsers.
+- Returns `label`, `created_at`, `timing`, and `clocks` from the snapshot.
+- Returns an error if no snapshots exist yet.
+- Example:
+
+```bash
+python3 skills/open-vivado/scripts/bridge.py send --command get_last_timing_summary
+```
 
 #### `get_timing_violations`
 
 - Optional JSON fields:
   - `max_paths`: maximum number of violating paths to return. Default is `10`.
+  - `clocks`: comma-separated clock names to filter violations by (e.g. `"userclk2,clk_125mhz"`).
+  - `path_groups`: comma-separated path group names to filter violations by.
+- Example (filter to a single clock domain):
+
+```bash
+python3 skills/open-vivado/scripts/bridge.py send --command get_timing_violations \
+  --args '{"max_paths":"20","clocks":"userclk2"}'
+```
 
 #### `report_timing_by_clock`
 
@@ -375,6 +532,13 @@ python3 skills/open-vivado/scripts/bridge.py send --command launch_implementatio
   - `clock`: clock name to analyze.
 - Optional JSON fields:
   - `max_paths`: maximum number of paths to return. Default is `10`.
+  - `format`: set to `json` to return parsed `{summary, violations, clocks}` instead of raw text.
+- Example (structured output):
+
+```bash
+python3 skills/open-vivado/scripts/bridge.py send --command report_timing_by_clock \
+  --args '{"clock":"userclk2","max_paths":"5","format":"json"}'
+```
 
 #### `generate_all_reports`
 
@@ -382,6 +546,7 @@ python3 skills/open-vivado/scripts/bridge.py send --command launch_implementatio
   - `output_dir`: directory to write `reports.json`.
   - `label`: snapshot label used by compare commands.
 - Returns a structured snapshot including timing, utilization, DRC excerpt, clocks, and power when available.
+- Snapshots are automatically evicted after the 20 most recent are stored.
 
 #### `report_power`
 
@@ -418,6 +583,20 @@ python3 skills/open-vivado/scripts/bridge.py send --command write_checkpoint \
 - Required JSON fields:
   - `file`: checkpoint path to load.
 
+#### `export_hardware`
+
+- Exports a hardware platform file (`.xsa`) for use with Vitis or PetaLinux.
+- Required JSON fields:
+  - `file`: output `.xsa` file path.
+- Optional JSON fields:
+  - `bitstream`: `"true"` to include the bitstream in the exported platform.
+- Example:
+
+```bash
+python3 skills/open-vivado/scripts/bridge.py send --command export_hardware \
+  --args '{"file":"/path/to/design.xsa","bitstream":"true"}'
+```
+
 ### Constraint and comparison commands
 
 #### `list_timing_constraints`
@@ -444,7 +623,9 @@ python3 skills/open-vivado/scripts/bridge.py send --command write_checkpoint \
 #### `suggest_constraints`
 
 - Parameters: none.
-- Returns heuristic constraint suggestions based on current XDC coverage.
+- Returns constraint suggestions based on current XDC coverage and live design data.
+- Uses actual clock names from `get_clocks` and port names from `list_ports` to produce concrete, actionable suggestions rather than generic templates.
+- Result includes `coverage`, `clocks` (current clock periods), and `suggestions` list.
 
 #### `compare_timing`
 
@@ -469,7 +650,7 @@ python3 skills/open-vivado/scripts/bridge.py send --command write_checkpoint \
 
 - Parameters: none.
 - Returns one line per defined clock with tab-separated fields: `name`, `period`, `frequency_mhz`, `waveform`, `is_generated`.
-- Requires an open project with synthesis or implementation results loaded.
+- Requires an open project with synthesis or implementation results loaded. Returns an informative warning message (not an error) when the project is open but no run is loaded yet.
 
 ### Runtime and diagnostics commands
 
@@ -526,12 +707,21 @@ python3 skills/open-vivado/scripts/bridge.py send --command write_checkpoint \
 
 - Optional JSON fields:
   - `path_index`: zero-based index into the current violation list. Default is `0`.
-- Returns severity-classified guidance (`critical` / `moderate` / `minor`) with path-specific suggestions using the actual source, destination, and path group from the violation.
+- Returns severity-classified guidance with path-specific suggestions.
+- Severity is calculated relative to the failing clock's period:
+  - `critical`: violation exceeds 20% of clock period.
+  - `moderate`: violation exceeds 8% of clock period.
+  - `minor`: violation is less than 8% of clock period.
+  - Falls back to absolute ns thresholds (`-2.0` / `-0.5`) if clock period is unavailable.
+- Result includes `clock_period_ns` when the clock period was resolved.
 
 ## Notes
 
 - Most commands require an open project.
 - Use JSON strings for `--args`.
 - Treat outputs prefixed with `ERROR:` or `CRITICAL:` as hard failures.
-- Bridge startup now uses a lock file in `~/.config/open-vivado/bridge_start.lock.json` to prevent duplicate Vivado launches.
+- Bridge startup uses a lock file in `~/.config/open-vivado/bridge_start.lock.json` to prevent duplicate Vivado launches. Exit code `4` means a lock conflict; use `restart` or `stop` + `unlock` to recover.
+- **WSL**: `XILINX_VIVADO` pointing to a Windows-mounted path (`/mnt/<drive>/…`) is automatically ignored with a warning; the bridge falls back to scanning `/opt` for a native Linux Vivado.
+- `wait_synthesis` and `wait_implementation` use non-blocking polling (Python-side) and will not cause the Tcl event loop to stall. The `--timeout-ms` passed to `send` must be larger than `args.timeout_ms` to avoid a client-side timeout before the run finishes.
+- Report snapshots are capped at 20 entries; the oldest are evicted automatically.
 - Development-oriented documentation lives under `doc/`.

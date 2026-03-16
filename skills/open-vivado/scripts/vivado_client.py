@@ -114,25 +114,47 @@ class VivadoClient:
         """Launch synthesis."""
         return self._send("launch_synthesis", {"jobs": str(jobs)}, timeout_ms=120000)["result"]
 
-    def wait_synthesis(self) -> str:
-        """Wait for synthesis to complete."""
-        return self._send("wait_synthesis", timeout_ms=300000)["result"]
+    def wait_synthesis(self, poll_interval_ms: int = 5000, timeout_ms: int = 3600000) -> str:
+        """Wait for synthesis to complete using non-blocking polling.
+
+        Args:
+            poll_interval_ms: How often to check run status (default 5 s).
+            timeout_ms: Hard ceiling before raising (default 1 hour).
+        """
+        return self._send(
+            "wait_synthesis",
+            {"poll_interval_ms": str(poll_interval_ms), "timeout_ms": str(timeout_ms)},
+            timeout_ms=timeout_ms + 10000,
+        )["result"]
 
     def get_synthesis_status(self) -> str:
-        """Get synthesis status."""
+        """Get synthesis status without blocking."""
         return self._send("get_synthesis_status")["result"]
 
     def open_synthesis_run(self) -> str:
         """Open synthesis run."""
         return self._send("open_synthesis_run", timeout_ms=60000)["result"]
 
+    def reset_run(self, run: str = "impl_1") -> str:
+        """Reset a synthesis or implementation run to allow re-execution."""
+        return self._send("reset_run", {"run": run})["result"]
+
     def launch_implementation(self, jobs: int = 4) -> str:
         """Launch implementation."""
         return self._send("launch_implementation", {"jobs": str(jobs)}, timeout_ms=120000)["result"]
 
-    def wait_implementation(self) -> str:
-        """Wait for implementation to complete."""
-        return self._send("wait_implementation", timeout_ms=300000)["result"]
+    def wait_implementation(self, poll_interval_ms: int = 5000, timeout_ms: int = 3600000) -> str:
+        """Wait for implementation to complete using non-blocking polling.
+
+        Args:
+            poll_interval_ms: How often to check run status (default 5 s).
+            timeout_ms: Hard ceiling before raising (default 1 hour).
+        """
+        return self._send(
+            "wait_implementation",
+            {"poll_interval_ms": str(poll_interval_ms), "timeout_ms": str(timeout_ms)},
+            timeout_ms=timeout_ms + 10000,
+        )["result"]
 
     def get_implementation_status(self) -> str:
         """Get implementation status."""
@@ -175,6 +197,32 @@ class VivadoClient:
         """Get DRC report."""
         return self._send("report_drc", timeout_ms=60000)["result"]
 
+    def check_timing(self, structured: bool = False) -> Any:
+        """Run check_timing and return results.
+
+        Args:
+            structured: If True, return parsed JSON dict instead of raw text.
+        """
+        args: Dict[str, Any] = {}
+        if structured:
+            args["format"] = "json"
+        return self._send("check_timing", args, timeout_ms=30000)["result"]
+
+    def report_methodology(self, structured: bool = False) -> Any:
+        """Run report_methodology and return results.
+
+        Args:
+            structured: If True, return parsed JSON dict instead of raw text.
+        """
+        args: Dict[str, Any] = {}
+        if structured:
+            args["format"] = "json"
+        return self._send("report_methodology", args, timeout_ms=60000)["result"]
+
+    def get_last_timing_summary(self) -> Dict[str, Any]:
+        """Return timing summary from the most recent stored snapshot (no Vivado call)."""
+        return self._send("get_last_timing_summary")["result"]
+
     def generate_bitstream(self, jobs: int = 4) -> str:
         """Generate bitstream."""
         return self._send("generate_bitstream", {"jobs": str(jobs)}, timeout_ms=300000)["result"]
@@ -191,9 +239,25 @@ class VivadoClient:
         """Get parsed timing summary data."""
         return self._send("get_timing_summary")["result"]
 
-    def get_timing_violations(self, max_paths: int = 10) -> Dict[str, Any]:
-        """Get parsed timing violations."""
-        return self._send("get_timing_violations", {"max_paths": max_paths}, timeout_ms=60000)["result"]
+    def get_timing_violations(
+        self,
+        max_paths: int = 10,
+        clocks: Optional[str] = None,
+        path_groups: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Get parsed timing violations.
+
+        Args:
+            max_paths: Maximum number of violation paths to return.
+            clocks: Comma-separated clock names to filter by (e.g. "userclk2,clk_125mhz").
+            path_groups: Comma-separated path group names to filter by.
+        """
+        args: Dict[str, Any] = {"max_paths": max_paths}
+        if clocks:
+            args["clocks"] = clocks
+        if path_groups:
+            args["path_groups"] = path_groups
+        return self._send("get_timing_violations", args, timeout_ms=60000)["result"]
 
     def report_power(self) -> Dict[str, Any]:
         """Get parsed power summary."""
@@ -295,15 +359,38 @@ class VivadoClient:
 
         Returns:
             Complete analysis including utilization, timing, and recommendations.
+            Reflects the current (post-implementation) design state.
         """
         util_report = self.report_utilization()
         timing_report = self.report_timing_summary()
 
-        return self.analyzer.analyze_all(
-            synth_report=util_report,
-            impl_report=util_report,
-            timing_report=timing_report
-        )
+        return "\n".join([
+            "# Vivado Build Summary",
+            "=" * 60,
+            "",
+            self.analyzer.analyze_implementation(util_report),
+            self.analyzer.analyze_timing(timing_report),
+            "=" * 60,
+        ])
+
+    def get_run_property(self, property: str, run: str = "impl_1") -> str:
+        """Get a property value from a synthesis or implementation run."""
+        return self._send("get_run_property", {"property": property, "run": run})["result"]
+
+    def set_run_property(self, property: str, value: str, run: str = "impl_1") -> str:
+        """Set a property on a synthesis or implementation run."""
+        return self._send("set_run_property", {"property": property, "value": value, "run": run})["result"]
+
+    def export_hardware(self, file: str, include_bitstream: bool = False) -> str:
+        """Export hardware platform (.xsa) for use with Vitis/SDK."""
+        args: Dict[str, Any] = {"file": file}
+        if include_bitstream:
+            args["bitstream"] = "true"
+        return self._send("export_hardware", args)["result"]
+
+    def list_ports(self, direction: str = "all") -> str:
+        """List design ports, optionally filtered by direction (IN/OUT/INOUT/all)."""
+        return self._send("list_ports", {"direction": direction})["result"]
 
 
 if __name__ == "__main__":
