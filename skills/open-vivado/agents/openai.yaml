@@ -1,0 +1,7 @@
+interface:
+  display_name: "Open Vivado"
+  short_description: "Automate end-to-end Vivado FPGA workflows."
+  default_prompt: "Use $open-vivado to create, build, analyze, and debug my Vivado FPGA design flow."
+
+policy:
+  allow_implicit_invocation: true
