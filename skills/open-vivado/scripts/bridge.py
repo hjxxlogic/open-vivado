@@ -23,8 +23,12 @@ from config_store import (
     resolve_config_dir,
     save_runtime,
 )
+from bridge_extensions import maybe_handle_local_command, record_history
 from platform_resolver import ResolutionError, is_windows, resolve_vivado_bin, resolve_windows_python
 from protocol import ProtocolError, build_request, send_jsonl
+
+
+LOCK_FILE_NAME = "bridge_start.lock.json"
 
 
 def _pick_free_port(host: str) -> int:
@@ -60,13 +64,61 @@ def _load_context(args: argparse.Namespace) -> tuple[Dict[str, Path], Dict[str, 
     return paths, config, runtime
 
 
+def _lock_path(paths: Dict[str, Path]) -> Path:
+    return paths["config_dir"] / LOCK_FILE_NAME
+
+
+def _read_lock(paths: Dict[str, Path]) -> Dict[str, Any]:
+    lock_path = _lock_path(paths)
+    if not lock_path.exists():
+        return {}
+    try:
+        return json.loads(lock_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+
+
+def _write_lock(paths: Dict[str, Path], payload: Dict[str, Any]) -> None:
+    _lock_path(paths).write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def _clear_lock(paths: Dict[str, Path]) -> None:
+    lock_path = _lock_path(paths)
+    if lock_path.exists():
+        lock_path.unlink()
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     paths, config, runtime = _load_context(args)
     host = str(config.get("host", "127.0.0.1"))
     unsafe_enabled = bool(args.unsafe or config.get("unsafe_enabled", False))
     timeout_ms = int(args.timeout_ms or config.get("timeout_ms", 15000))
 
+    lock = _read_lock(paths)
+    if lock:
+        lock_pid = int(lock.get("pid", 0))
+        if lock_pid and _is_pid_alive(lock_pid):
+            runtime_pid = int(runtime.get("pid", 0)) if runtime else 0
+            if runtime_pid and runtime_pid == lock_pid and _is_pid_alive(runtime_pid):
+                print(json.dumps({"ok": True, "status": "already-running", "runtime": runtime, "lock": lock}, indent=2))
+                return 0
+            print(json.dumps({
+                "ok": False,
+                "error": "Bridge start locked: an existing Vivado bridge process is still running.",
+                "lock": lock,
+            }, indent=2))
+            return 3
+        _clear_lock(paths)
+
     if runtime.get("pid") and _is_pid_alive(int(runtime["pid"])):
+        if not lock:
+            _write_lock(paths, {
+                "pid": int(runtime["pid"]),
+                "host": runtime.get("host"),
+                "port": runtime.get("port"),
+                "started_at": runtime.get("started_at"),
+                "source": "runtime-sync",
+            })
         print(json.dumps({"ok": True, "status": "already-running", "runtime": runtime}, indent=2))
         return 0
 
@@ -160,23 +212,42 @@ def cmd_start(args: argparse.Namespace) -> int:
         "ready": ready,
     }
     save_runtime(paths, runtime_payload)
+    _write_lock(paths, {
+        "pid": proc.pid,
+        "host": host,
+        "port": port,
+        "started_at": runtime_payload["started_at"],
+        "vivado_bin": str(vivado_bin),
+    })
     print(json.dumps({"ok": True, "runtime": runtime_payload}, indent=2))
     return 0 if ready else 3
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     paths, _config, runtime = _load_context(args)
+    lock = _read_lock(paths)
     if not runtime:
-        print(json.dumps({"ok": True, "status": "stopped"}, indent=2))
+        if lock:
+            lock_pid = int(lock.get("pid", 0))
+            lock["alive"] = _is_pid_alive(lock_pid) if lock_pid else False
+        print(json.dumps({"ok": True, "status": "stopped", "lock": lock or None}, indent=2))
         return 0
     pid = int(runtime.get("pid", 0))
     runtime["alive"] = _is_pid_alive(pid) if pid else False
-    print(json.dumps({"ok": True, "status": "running" if runtime["alive"] else "stale", "runtime": runtime}, indent=2))
+    if lock:
+        lock_pid = int(lock.get("pid", 0))
+        lock["alive"] = _is_pid_alive(lock_pid) if lock_pid else False
+    print(json.dumps({
+        "ok": True,
+        "status": "running" if runtime["alive"] else "stale",
+        "runtime": runtime,
+        "lock": lock or None,
+    }, indent=2))
     return 0
 
 
 def cmd_send(args: argparse.Namespace) -> int:
-    _paths, config, runtime = _load_context(args)
+    paths, config, runtime = _load_context(args)
     host = args.host or runtime.get("host") or config.get("host", "127.0.0.1")
     port = int(args.port or runtime.get("port") or config.get("port") or 0)
     if not port:
@@ -184,6 +255,31 @@ def cmd_send(args: argparse.Namespace) -> int:
         return 2
 
     timeout_ms = int(args.timeout_ms or runtime.get("timeout_ms") or config.get("timeout_ms", 15000))
+
+    def send_server(command: str, cmd_args: Dict[str, Any] | None = None, timeout_ms: int | None = None, mode: str = "safe") -> Dict[str, Any]:
+        effective_timeout = int(timeout_ms or runtime.get("timeout_ms") or config.get("timeout_ms", 15000))
+        payload = build_request(
+            command=command,
+            args=json.dumps(cmd_args) if cmd_args else "",
+            mode=mode,
+            timeout_ms=effective_timeout,
+        )
+        return send_jsonl(host=host, port=port, payload=payload, timeout_ms=effective_timeout)
+
+    local_response = maybe_handle_local_command(
+        command=args.command,
+        args_text=args.args,
+        paths=paths,
+        config=config,
+        runtime=runtime,
+        send_server=send_server,
+    )
+    if local_response is not None:
+        print(json.dumps(local_response, indent=2))
+        if local_response.get("ok"):
+            record_history(args.command, args.args, local_response, paths, config, runtime, send_server)
+        return 0 if local_response.get("ok") else 5
+
     req = build_request(
         command=args.command,
         args=args.args,
@@ -196,6 +292,8 @@ def cmd_send(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         return 4
     print(json.dumps(resp, indent=2))
+    if resp.get("ok"):
+        record_history(args.command, args.args, resp, paths, config, runtime, send_server)
     return 0 if resp.get("ok") else 5
 
 
@@ -218,7 +316,40 @@ def cmd_stop(args: argparse.Namespace) -> int:
             return 2
 
     clear_runtime(paths)
+    _clear_lock(paths)
     print(json.dumps({"ok": True, "status": "stopped"}, indent=2))
+    return 0
+
+
+def cmd_unlock(args: argparse.Namespace) -> int:
+    paths, _config, runtime = _load_context(args)
+    lock = _read_lock(paths)
+    if not lock:
+        print(json.dumps({"ok": True, "status": "no-lock"}, indent=2))
+        return 0
+
+    lock_pid = int(lock.get("pid", 0))
+    runtime_pid = int(runtime.get("pid", 0)) if runtime else 0
+
+    if lock_pid and _is_pid_alive(lock_pid):
+        # Never unlock if the lock points to a live process unless forced.
+        if not args.force:
+            print(json.dumps({
+                "ok": False,
+                "error": "Lock is active. Use stop first, or run unlock --force if you are certain.",
+                "lock": lock,
+            }, indent=2))
+            return 2
+        if runtime_pid == lock_pid:
+            print(json.dumps({
+                "ok": False,
+                "error": "Refusing to force-unlock the active runtime lock for the current bridge process.",
+                "lock": lock,
+            }, indent=2))
+            return 2
+
+    _clear_lock(paths)
+    print(json.dumps({"ok": True, "status": "unlocked", "cleared_lock": lock}, indent=2))
     return 0
 
 
@@ -249,6 +380,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_stop = sub.add_parser("stop", help="Stop Vivado bridge process")
     p_stop.set_defaults(func=cmd_stop)
+
+    p_unlock = sub.add_parser("unlock", help="Clear stale bridge startup lock")
+    p_unlock.add_argument("--force", action="store_true", help="Force unlock if lock PID is alive (except current runtime PID)")
+    p_unlock.set_defaults(func=cmd_unlock)
 
     return parser
 

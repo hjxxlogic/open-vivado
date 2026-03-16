@@ -19,11 +19,14 @@ namespace eval ::open_vivado {
         launch_runs
         wait_on_run
         open_run
+        report_timing
         report_timing_summary
         report_utilization
         report_drc
+        report_power
         write_bitstream
         write_checkpoint
+        read_checkpoint
         read_verilog
         read_vhdl
         read_xdc
@@ -79,20 +82,32 @@ proc ::open_vivado::is_head_allowed {head} {
 }
 
 proc ::open_vivado::parse_json_args {args_text} {
-    # Simple JSON parser for command arguments
-    # Returns a dict with key-value pairs
+    # Lightweight JSON object parser for flat key/value args.
+    # Supports "k":"v", "k":123, "k":true/false/null.
     set result [dict create]
 
-    # Remove outer braces if present
     set json [string trim $args_text]
+    if {$json eq ""} {
+        return $result
+    }
     set json [string trim $json "\{\}"]
+    if {$json eq ""} {
+        return $result
+    }
 
-    # Split by comma (simple approach, doesn't handle nested objects)
     set pairs [split $json ","]
 
     foreach pair $pairs {
-        # Match "key":"value" or "key": "value"
-        if {[regexp {"([^"]+)"\s*:\s*"([^"]*)"} $pair -> key val]} {
+        set item [string trim $pair]
+        if {$item eq ""} {
+            continue
+        }
+        if {[regexp {"([^"]+)"\s*:\s*"((?:[^"\\]|\\.)*)"} $item -> key raw]} {
+            set val [string map [list "\\\"" "\"" "\\\\" "\\" "\\n" "\n" "\\r" "\r" "\\t" "\t"] $raw]
+            dict set result $key $val
+            continue
+        }
+        if {[regexp {"([^"]+)"\s*:\s*(true|false|null|-?[0-9]+(?:\.[0-9]+)?)} $item -> key val]} {
             dict set result $key $val
         }
     }
@@ -170,6 +185,23 @@ proc ::open_vivado::dispatch_safe {command args_text} {
             }
             return $info
         }
+        "get_design_state" {
+            if {[current_instance -quiet] ne ""} {
+                return "checkpoint"
+            }
+            if {[current_project -quiet] eq ""} {
+                return "closed"
+            }
+            set synth_status [get_property STATUS [get_runs synth_1]]
+            set impl_status [get_property STATUS [get_runs impl_1]]
+            if {[string match "*Open*" $impl_status]} {
+                return "implementation"
+            }
+            if {[string match "*Open*" $synth_status]} {
+                return "synthesis"
+            }
+            return "project"
+        }
         "add_source_file" {
             set args [::open_vivado::parse_json_args $args_text]
             set file [dict get $args file]
@@ -226,6 +258,10 @@ proc ::open_vivado::dispatch_safe {command args_text} {
         }
         "launch_implementation" {
             set args [::open_vivado::parse_json_args $args_text]
+            if {[dict exists $args reference_checkpoint]} {
+                set ref_checkpoint [dict get $args reference_checkpoint]
+                set_property incremental_checkpoint $ref_checkpoint [get_runs impl_1]
+            }
             if {[dict exists $args jobs]} {
                 set jobs [dict get $args jobs]
                 launch_runs impl_1 -jobs $jobs
@@ -257,8 +293,41 @@ proc ::open_vivado::dispatch_safe {command args_text} {
             set report [report_timing_summary -return_string]
             return $report
         }
+        "report_timing_violations" {
+            set args [::open_vivado::parse_json_args $args_text]
+            if {[dict exists $args max_paths]} {
+                set max_paths [dict get $args max_paths]
+            } else {
+                set max_paths 10
+            }
+            set report [report_timing -return_string -max_paths $max_paths -slack_lesser_than 0]
+            return $report
+        }
+        "report_timing_by_clock" {
+            set args [::open_vivado::parse_json_args $args_text]
+            if {![dict exists $args clock]} {
+                error "Missing required parameter: clock"
+            }
+            set clock_name [dict get $args clock]
+            if {[dict exists $args max_paths]} {
+                set max_paths [dict get $args max_paths]
+            } else {
+                set max_paths 10
+            }
+            set clk [get_clocks $clock_name]
+            if {[llength $clk] == 0} {
+                error "Clock not found: $clock_name"
+            }
+            set report [report_timing -return_string -max_paths $max_paths -slack_lesser_than 0 \
+                -from [all_registers -clock $clk] -to [all_registers -clock $clk]]
+            return $report
+        }
         "report_drc" {
             set report [report_drc -return_string]
+            return $report
+        }
+        "report_power" {
+            set report [report_power -return_string]
             return $report
         }
         "generate_bitstream" {
@@ -276,6 +345,15 @@ proc ::open_vivado::dispatch_safe {command args_text} {
             set file [dict get $args file]
             write_checkpoint $file
             return "Checkpoint written to: $file"
+        }
+        "read_checkpoint" {
+            set args [::open_vivado::parse_json_args $args_text]
+            if {![dict exists $args file]} {
+                error "Missing required parameter: file"
+            }
+            set file [dict get $args file]
+            read_checkpoint $file
+            return "Checkpoint loaded: $file"
         }
         default {
             error "unknown safe command '$command'"

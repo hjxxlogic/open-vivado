@@ -5,11 +5,11 @@
 This repository is a skill package, not an application codebase. Keep edits focused on skill artifacts:
 
 - `skills/open-vivado/SKILL.md`: primary skill entrypoint (frontmatter + workflow guidance).
-- `skills/open-vivado/references/`: detailed capability and workflow docs.
+- `doc/`: detailed capability and workflow docs.
 - `skills/open-vivado/agents/openai.yaml`: UI/runtime metadata for skill discovery and invocation.
 - `llms.md`: source/background document; do not treat as the active skill spec once content is migrated.
 
-When adding new content, prefer progressive disclosure: keep `SKILL.md` concise and move detailed material into `references/`.
+When adding new content, prefer progressive disclosure: keep `SKILL.md` concise and move detailed material into `doc/`.
 
 ## Build, Test, and Development Commands
 

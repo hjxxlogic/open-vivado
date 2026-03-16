@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from bridge_extensions import maybe_handle_local_command
 from config_store import ensure_layout, load_config, load_runtime, resolve_config_dir
 from protocol import ProtocolError, build_request, send_jsonl
 from report_analyzer import VivadoReportAnalyzer
@@ -31,8 +32,28 @@ class VivadoClient:
 
         timeout = timeout_ms or self.runtime.get("timeout_ms") or self.config.get("timeout_ms", 15000)
 
-        # Convert args dict to JSON string
+        def send_server(server_command: str, cmd_args: Optional[Dict[str, Any]] = None, timeout_ms: Optional[int] = None, mode: str = "safe") -> Dict[str, Any]:
+            req = build_request(
+                command=server_command,
+                args=json.dumps(cmd_args) if cmd_args else "",
+                mode=mode,
+                timeout_ms=timeout_ms or timeout,
+            )
+            return send_jsonl(host=host, port=port, payload=req, timeout_ms=timeout_ms or timeout)
+
         args_str = json.dumps(args) if args else ""
+        local_response = maybe_handle_local_command(
+            command=command,
+            args_text=args_str,
+            paths=self.paths,
+            config=self.config,
+            runtime=self.runtime,
+            send_server=send_server,
+        )
+        if local_response is not None:
+            if not local_response.get("ok"):
+                raise RuntimeError(local_response.get("error", "Unknown error"))
+            return local_response
 
         req = build_request(command=command, args=args_str, mode="safe", timeout_ms=timeout)
         resp = send_jsonl(host=host, port=port, payload=req, timeout_ms=timeout)
@@ -129,6 +150,27 @@ class VivadoClient:
         """Get timing summary report."""
         return self._send("report_timing_summary", timeout_ms=60000)["result"]
 
+    def report_timing_summary_compact(
+        self,
+        summary_only: bool = False,
+        violations_only: bool = False,
+        max_paths: int = 10,
+        report_file: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Get filtered/compact timing output."""
+        args: Dict[str, Any] = {
+            "format": "json",
+            "max_paths": str(max_paths),
+            "exclude_met_paths": "true",
+        }
+        if summary_only:
+            args["summary_only"] = "true"
+        if violations_only:
+            args["violations_only"] = "true"
+        if report_file:
+            args["report_file"] = report_file
+        return self._send("report_timing_summary", args, timeout_ms=60000)["result"]
+
     def report_drc(self) -> str:
         """Get DRC report."""
         return self._send("report_drc", timeout_ms=60000)["result"]
@@ -140,6 +182,85 @@ class VivadoClient:
     def write_checkpoint(self, file: str) -> str:
         """Write checkpoint file."""
         return self._send("write_checkpoint", {"file": file})["result"]
+
+    def read_checkpoint(self, file: str) -> str:
+        """Load a checkpoint into the current session."""
+        return self._send("read_checkpoint", {"file": file})["result"]
+
+    def get_timing_summary(self) -> Dict[str, Any]:
+        """Get parsed timing summary data."""
+        return self._send("get_timing_summary")["result"]
+
+    def get_timing_violations(self, max_paths: int = 10) -> Dict[str, Any]:
+        """Get parsed timing violations."""
+        return self._send("get_timing_violations", {"max_paths": max_paths}, timeout_ms=60000)["result"]
+
+    def report_power(self) -> Dict[str, Any]:
+        """Get parsed power summary."""
+        return self._send("report_power", timeout_ms=60000)["result"]
+
+    def generate_all_reports(self, output_dir: Optional[str] = None, label: Optional[str] = None) -> Dict[str, Any]:
+        """Generate a snapshot of key reports."""
+        args: Dict[str, Any] = {}
+        if output_dir:
+            args["output_dir"] = output_dir
+        if label:
+            args["label"] = label
+        return self._send("generate_all_reports", args, timeout_ms=300000)["result"]
+
+    def compare_timing(self, baseline: Optional[str] = None, current: Optional[str] = None) -> Dict[str, Any]:
+        """Compare timing snapshots."""
+        args: Dict[str, Any] = {}
+        if baseline:
+            args["baseline"] = baseline
+        if current:
+            args["current"] = current
+        return self._send("compare_timing", args)["result"]
+
+    def compare_utilization(self, baseline: Optional[str] = None, current: Optional[str] = None) -> Dict[str, Any]:
+        """Compare utilization snapshots."""
+        args: Dict[str, Any] = {}
+        if baseline:
+            args["baseline"] = baseline
+        if current:
+            args["current"] = current
+        return self._send("compare_utilization", args)["result"]
+
+    def list_timing_constraints(self) -> Dict[str, Any]:
+        """List timing constraints found in current XDC files."""
+        return self._send("list_timing_constraints")["result"]
+
+    def add_timing_constraint(self, **kwargs: Any) -> Dict[str, Any]:
+        """Append a timing constraint to an XDC file."""
+        return self._send("add_timing_constraint", kwargs)["result"]
+
+    def check_constraint_coverage(self) -> Dict[str, Any]:
+        """Check coarse timing constraint coverage."""
+        return self._send("check_constraint_coverage")["result"]
+
+    def suggest_constraints(self) -> Dict[str, Any]:
+        """Suggest missing timing constraints."""
+        return self._send("suggest_constraints")["result"]
+
+    def list_checkpoints(self) -> Dict[str, Any]:
+        """List checkpoints under the current project directory."""
+        return self._send("list_checkpoints")["result"]
+
+    def compare_checkpoints(self, baseline: str, current: str) -> Dict[str, Any]:
+        """Compare two checkpoint files by metadata and content hash."""
+        return self._send("compare_checkpoints", {"baseline": baseline, "current": current})["result"]
+
+    def get_build_stats(self) -> Dict[str, Any]:
+        """Get build timing stats from recorded history."""
+        return self._send("get_build_stats")["result"]
+
+    def compare_last_two_builds(self) -> Dict[str, Any]:
+        """Compare timing/utilization deltas for the latest two snapshots."""
+        return self._send("compare_last_two_builds")["result"]
+
+    def timing_trend(self, last_n: int = 5) -> Dict[str, Any]:
+        """Get snapshot-based timing trend rows."""
+        return self._send("timing_trend", {"last_n": last_n})["result"]
 
     # Report analysis methods
 

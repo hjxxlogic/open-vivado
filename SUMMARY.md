@@ -82,10 +82,11 @@ print(client.report_utilization())
 ### 4. 文档完善 ✅
 
 **更新的文档:**
-- `SKILL.md` - 主技能文档，包含 safe 模式命令列表和 Python API 示例
-- `references/capabilities.md` - 完整能力参考，包含 CLI 和 Python API 用法
-- `references/recipes.md` - 常见工作流配方，包含完整代码示例
-- `references/troubleshooting.md` - 故障排除指南，包含平台特定问题
+- `SKILL.md` - 主技能文档，仅保留命令行使用方式
+- `doc/cli-reference.md` - 完整能力参考，包含 CLI 和 Python API 用法
+- `doc/development-recipes.md` - 常见工作流配方，包含完整代码示例
+- `doc/report-analysis.md` - 报告分析与 AI 友好输出说明
+- `doc/troubleshooting.md` - 故障排除指南，包含平台特定问题
 - `README.md` - 项目概述、快速开始、架构说明
 
 **文档特点:**
@@ -161,14 +162,15 @@ open-vivado/
 ├── temp/                                       # 临时测试目录
 │   ├── led_blink.v                            # 测试 RTL
 │   └── constraints.xdc                        # 测试约束
+├── doc/
+│   ├── cli-reference.md                      # 能力与命令参考
+│   ├── development-recipes.md                # 工作流配方
+│   ├── report-analysis.md                    # 报告分析说明
+│   └── troubleshooting.md                    # 故障排除
 └── skills/open-vivado/
-    ├── SKILL.md                               # 技能主文档
+    ├── SKILL.md                               # 技能主文档（仅 CLI 用法）
     ├── agents/
     │   └── openai.yaml                        # 技能元数据
-    ├── references/
-    │   ├── capabilities.md                    # 能力参考
-    │   ├── recipes.md                         # 工作流配方
-    │   └── troubleshooting.md                 # 故障排除
     └── scripts/
         ├── bridge.py                          # 桥接控制器
         ├── vivado_client.py                   # Python 客户端 API

@@ -2,6 +2,8 @@
 
 This reference maps the available functional surface for Vivado workflows.
 
+In addition to raw bridge commands, the CLI now includes local extension commands for parsed timing/power summaries, report snapshots, constraint helpers, checkpoint comparison, and build-history analysis.
+
 ## Bridge Runtime Capabilities
 
 Skill-local bridge scripts provide process and protocol control:
@@ -97,6 +99,19 @@ python3 scripts/bridge.py send --command report_utilization \
 
 All reports return full text output that can be parsed or displayed.
 
+Additional extension commands:
+
+- `get_timing_summary`: parsed timing JSON.
+- `get_timing_summary`: compact output, summary only when timing meets; summary + violating paths when timing fails.
+- `report_timing_summary --args '{"format":"json","summary_only":"true"}'`: summary-only parsed timing result.
+- `report_timing_summary --args '{"format":"json","report_file":"/tmp/timing_full.rpt"}'`: save full raw report and return compact JSON.
+- `get_timing_violations`: parsed violating paths.
+- `report_timing_by_clock`: timing report scoped to a clock.
+- `generate_all_reports`: aggregate timing/utilization/DRC/power snapshot.
+- `report_power`: parsed power JSON.
+- `compare_timing`, `compare_utilization`, `compare_power`: compare stored snapshots.
+- `diagnose_timing_violation`: heuristic diagnosis for one violating path.
+
 ## Bitstream and Checkpoint
 
 **Python API:**
@@ -113,6 +128,26 @@ python3 scripts/bridge.py send --command generate_bitstream \
 python3 scripts/bridge.py send --command write_checkpoint \
   --args '{"file":"/path/to/checkpoint.dcp"}'
 ```
+
+Additional extension commands:
+
+- `read_checkpoint`: load a checkpoint into the current session.
+- `list_checkpoints`: recursively list `.dcp` files under the current project.
+- `compare_checkpoints`: compare checkpoint metadata and content hash.
+
+## Constraints and Runtime Helpers
+
+- `list_timing_constraints`: read timing constraints from XDC files.
+- `add_timing_constraint`: append common timing constraints to an XDC file.
+- `check_constraint_coverage`: coarse coverage counters for timing constraints.
+- `suggest_constraints`: heuristic guidance for missing constraints.
+- `set_power_opt`: store bridge-side power preference.
+- `set_language`: store bridge-side language preference.
+- `get_build_stats`: latest synthesis/implementation/bitstream durations.
+- `analyze_build_trends`: moving-average build duration summary.
+- `get_incremental_status`: latest tracked incremental build request.
+- `compare_last_two_builds`: compare timing/utilization across the two newest snapshots.
+- `timing_trend`: show snapshot-based WNS/TNS/failing-endpoint trend.
 
 ## Platform Support
 
