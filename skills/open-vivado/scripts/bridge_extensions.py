@@ -164,6 +164,7 @@ class BridgeExtensions:
             resp = self.send_server(candidate, timeout_ms=60000)
             if resp.get("ok"):
                 return
+        raise RuntimeError("Failed to open a design run. Run open_implementation_run or open_synthesis_run manually first.")
 
     def _fetch_raw_reports(self) -> Dict[str, str]:
         self._ensure_design_open()
@@ -409,8 +410,9 @@ class BridgeExtensions:
             current = self._snapshot_for_compare(args, "current")
             if "power" not in baseline or "power" not in current:
                 raise ValueError("Power data missing from one or both snapshots")
-            baseline_power = PowerSummary(**baseline["power"])
-            current_power = PowerSummary(**current["power"])
+            _ps_keys = {"total_on_chip", "dynamic", "static", "effective_thetaja"}
+            baseline_power = PowerSummary(**{k: v for k, v in baseline["power"].items() if k in _ps_keys})
+            current_power = PowerSummary(**{k: v for k, v in current["power"].items() if k in _ps_keys})
             return {"ok": True, "result": self.analyzer.compare_power_summaries(baseline_power, current_power)}
 
         if command == "get_incremental_status":
@@ -491,7 +493,9 @@ class BridgeExtensions:
                 if line.startswith("Directory: "):
                     project_dir = line.split(": ", 1)[1]
                     break
-            search_root = Path(project_dir).expanduser().resolve() if project_dir else Path.cwd()
+            if not project_dir:
+                return {"ok": False, "error": "Could not determine project directory. Open a project first."}
+            search_root = Path(project_dir).expanduser().resolve()
             checkpoints = [str(path) for path in sorted(search_root.rglob("*.dcp"))]
             return {"ok": True, "result": {"count": len(checkpoints), "checkpoints": checkpoints}}
 
@@ -587,18 +591,35 @@ class BridgeExtensions:
                 raise ValueError(f"Violation index {index} out of range")
             violation = violations[index]
             slack = float(violation["slack"])
+            path_group = str(violation.get("path_group", ""))
+            path_type = str(violation.get("path_type", ""))
+            source = str(violation.get("source", ""))
+            destination = str(violation.get("destination", ""))
+            severity = "critical" if slack < -2.0 else "moderate" if slack < -0.5 else "minor"
             suggestions = []
-            if slack < -1.0:
-                suggestions.append("Add one or more pipeline stages on the failing datapath.")
+            if severity == "critical":
+                suggestions.append(f"Critical violation ({slack:.3f} ns): add pipeline registers to break this long combinational path.")
+                suggestions.append("Use report_timing to locate the deepest combinational segment and insert registers there.")
+            elif severity == "moderate":
+                suggestions.append(f"Moderate violation ({slack:.3f} ns): try improving placement and reducing fanout on the failing path.")
+                suggestions.append("Consider synthesis strategies such as 'AreaOptimized_high' or 'AlternateRoutability'.")
             else:
-                suggestions.append("Review placement and fanout on the failing path.")
-            suggestions.append("Inspect the source and destination logic cone for excessive combinational depth.")
-            suggestions.append("Check whether the associated clock constraint is overly aggressive.")
+                suggestions.append(f"Minor violation ({slack:.3f} ns): review clock period or add a Pblock to tighten placement.")
+            if "hold" in path_type.lower():
+                suggestions.append("Hold violation detected: add delay buffers or check clock skew between source and destination.")
+            if source:
+                suggestions.append(f"Inspect source logic cone starting at: '{source}'.")
+            if destination:
+                suggestions.append(f"Inspect destination register: '{destination}'.")
+            if path_group and path_group not in {"(none)", ""}:
+                suggestions.append(f"Check for excessive fanout or unbalanced CDC paths within clock domain '{path_group}'.")
+            improvement_range = "1.0-3.0" if severity == "critical" else "0.5-1.5" if severity == "moderate" else "0.1-0.5"
             return {"ok": True, "result": {
-                "issue": f"Timing violation on path group {violation['path_group']}",
+                "severity": severity,
+                "issue": f"Timing violation on path group '{path_group}' ({path_type})",
                 "path": violation,
                 "suggestions": suggestions,
-                "estimated_improvement": "0.2-1.0 ns depending on logic depth and routing.",
+                "estimated_improvement": f"{improvement_range} ns depending on logic depth and routing.",
             }}
 
         raise ValueError(f"Unsupported local command: {command}")

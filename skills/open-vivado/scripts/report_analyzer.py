@@ -57,7 +57,6 @@ class PowerSummary:
     total_on_chip: Optional[float]
     dynamic: Optional[float]
     static: Optional[float]
-    device_static: Optional[float]
     effective_thetaja: Optional[float]
 
 
@@ -266,7 +265,6 @@ class VivadoReportAnalyzer:
             total_on_chip=total_on_chip,
             dynamic=dynamic,
             static=static,
-            device_static=static,
             effective_thetaja=effective_thetaja,
         )
 
@@ -362,22 +360,55 @@ class VivadoReportAnalyzer:
 
     @staticmethod
     def parse_clocks(report: str) -> List[ClockSummary]:
-        """Parse clock definitions from timing report."""
+        """Parse clock summary table from report_timing_summary output."""
         clocks = []
 
-        # Pattern to match clock definitions
-        clock_pattern = r'create_clock.*?-period\s+([\d.]+).*?-name\s+(\S+)'
+        cs_match = re.search(r'Clock Summary', report, re.IGNORECASE)
+        if not cs_match:
+            return clocks
 
-        for match in re.finditer(clock_pattern, report):
-            period = float(match.group(1))
-            name = match.group(2)
-            frequency = 1000.0 / period if period > 0 else 0.0
+        tail = report[cs_match.start():]
+        lines = tail.splitlines()
+
+        header_idx: Optional[int] = None
+        for i, line in enumerate(lines):
+            if re.search(r'\bPeriod\b', line, re.IGNORECASE):
+                header_idx = i
+                break
+        if header_idx is None:
+            return clocks
+
+        for line in lines[header_idx + 1:]:
+            stripped = line.strip()
+            if not stripped:
+                break
+            if re.fullmatch(r'[-\s|]+', stripped):
+                continue
+            if re.search(r'\bPeriod\b|\bWaveform\b|\bFrequency\b', stripped, re.IGNORECASE):
+                continue
+
+            parts = stripped.split()
+            if not parts:
+                continue
+            name = parts[0]
+
+            waveform_match = re.search(r'\{([^}]*)\}', stripped)
+            waveform = waveform_match.group(0) if waveform_match else "N/A"
+
+            rest = re.sub(r'\{[^}]*\}', '', stripped[len(name):])
+            float_matches = re.findall(r'(?<!\d)([\d]+\.[\d]+)(?!\d)', rest)
+            if not float_matches:
+                continue
+            period = float(float_matches[0])
+            if period <= 0:
+                continue
+            frequency = round(1000.0 / period, 3)
 
             clocks.append(ClockSummary(
                 name=name,
                 period=period,
                 frequency=frequency,
-                waveform="N/A"
+                waveform=waveform,
             ))
 
         return clocks

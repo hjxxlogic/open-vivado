@@ -139,6 +139,33 @@ Behavior:
    python3 skills/open-vivado/scripts/bridge.py stop
    ```
 
+## Incremental build workflow
+
+Use incremental compilation to speed up re-runs after small RTL changes:
+
+1. Complete a full build and save a reference checkpoint:
+   ```bash
+   python3 skills/open-vivado/scripts/bridge.py send --command write_checkpoint \
+     --args '{"file":"/path/to/reference.dcp"}'
+   ```
+2. Make RTL changes, then launch incremental synthesis:
+   ```bash
+   python3 skills/open-vivado/scripts/bridge.py send --command launch_synthesis \
+     --args '{"jobs":"4","incremental":"true"}' --timeout-ms 120000
+   python3 skills/open-vivado/scripts/bridge.py send --command wait_synthesis --timeout-ms 300000
+   ```
+3. Launch incremental implementation with the reference checkpoint:
+   ```bash
+   python3 skills/open-vivado/scripts/bridge.py send --command launch_implementation \
+     --args '{"jobs":"4","incremental":"true","reference_checkpoint":"/path/to/reference.dcp"}' \
+     --timeout-ms 120000
+   python3 skills/open-vivado/scripts/bridge.py send --command wait_implementation --timeout-ms 300000
+   ```
+4. Compare results against the baseline:
+   ```bash
+   python3 skills/open-vivado/scripts/bridge.py send --command compare_last_two_builds
+   ```
+
 ## Safe-mode command reference
 
 All commands below are sent through:
@@ -308,14 +335,22 @@ python3 skills/open-vivado/scripts/bridge.py send --command launch_implementatio
 
 - Parameters: none.
 - Returns the raw `report_timing_summary` text.
-- Extended JSON args:
-  - `summary_only`: set to `"true"` to return only structured summary.
-  - `violations_only`: set to `"true"` to return only violating paths.
-  - `max_paths`: max number of violating paths to return when `violations_only` is enabled.
-  - `exclude_met_paths`: set to `"true"` (default behavior) to hide met paths in parsed output.
-  - `report_file`: optional path to save the full raw timing report text.
-  - `format`: set to `json` for parsed summary output.
-  - `raw`: set to `"true"` to force raw Vivado text output when `format=json|smart` is used.
+- Extended JSON args activate local parsing when any of the following are present:
+  - `format`: set to `json` for parsed JSON output (summary + violations).
+  - `raw`: set to `"true"` to force raw Vivado text even when `format=json` is set.
+  - `summary_only`: set to `"true"` to return only the parsed timing summary dict, no violations.
+  - `violations_only`: set to `"true"` to return only violating paths (delegates to `get_timing_violations`).
+  - `max_paths`: max violation paths to include. Default is `10`.
+  - `exclude_met_paths`: set to `"true"` (default) to hide met paths in parsed output.
+  - `report_file`: path to save the full raw timing text alongside parsed output.
+
+  | `format` | `raw` | `violations_only` | `summary_only` | Output |
+  |----------|-------|-------------------|----------------|--------|
+  | — | — | — | — | raw Vivado text |
+  | `json` | — | — | — | `{summary, violations}` JSON |
+  | `json` | `true` | — | — | raw Vivado text |
+  | — | — | `true` | — | violations list only |
+  | — | — | — | `true` | summary dict only |
 
 #### `report_drc`
 
@@ -359,7 +394,7 @@ python3 skills/open-vivado/scripts/bridge.py send --command launch_implementatio
 
 - Optional JSON fields:
   - `jobs`: parallel job count for `launch_runs impl_1 -to_step write_bitstream`.
-- Starts bitstream generation from the implementation run.
+- Runs `launch_runs impl_1 -to_step write_bitstream`, which **re-runs the implementation run through the write_bitstream step**. If implementation already completed cleanly, Vivado will skip unchanged steps; otherwise it re-executes from the last incomplete step.
 - Example:
 
 ```bash
@@ -430,6 +465,12 @@ python3 skills/open-vivado/scripts/bridge.py send --command write_checkpoint \
   - `baseline`: stored snapshot label.
   - `current`: stored snapshot label.
 
+#### `get_clocks`
+
+- Parameters: none.
+- Returns one line per defined clock with tab-separated fields: `name`, `period`, `frequency_mhz`, `waveform`, `is_generated`.
+- Requires an open project with synthesis or implementation results loaded.
+
 ### Runtime and diagnostics commands
 
 #### `set_power_opt`
@@ -485,7 +526,7 @@ python3 skills/open-vivado/scripts/bridge.py send --command write_checkpoint \
 
 - Optional JSON fields:
   - `path_index`: zero-based index into the current violation list. Default is `0`.
-- Returns heuristic root-cause guidance for the selected violating path.
+- Returns severity-classified guidance (`critical` / `moderate` / `minor`) with path-specific suggestions using the actual source, destination, and path group from the violation.
 
 ## Notes
 

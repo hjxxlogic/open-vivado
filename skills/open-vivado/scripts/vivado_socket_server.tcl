@@ -84,6 +84,8 @@ proc ::open_vivado::is_head_allowed {head} {
 proc ::open_vivado::parse_json_args {args_text} {
     # Lightweight JSON object parser for flat key/value args.
     # Supports "k":"v", "k":123, "k":true/false/null.
+    # Uses a state machine to split on top-level commas only,
+    # correctly handling commas inside quoted string values.
     set result [dict create]
 
     set json [string trim $args_text]
@@ -95,14 +97,44 @@ proc ::open_vivado::parse_json_args {args_text} {
         return $result
     }
 
-    set pairs [split $json ","]
+    # State-machine split: accumulate pairs, respecting quoted strings
+    set pairs {}
+    set current ""
+    set in_string 0
+    set escape 0
+    foreach ch [split $json ""] {
+        if {$escape} {
+            append current $ch
+            set escape 0
+            continue
+        }
+        if {$ch eq "\\"} {
+            append current $ch
+            set escape 1
+            continue
+        }
+        if {$ch eq "\""} {
+            set in_string [expr {!$in_string}]
+            append current $ch
+            continue
+        }
+        if {!$in_string && $ch eq ","} {
+            lappend pairs $current
+            set current ""
+            continue
+        }
+        append current $ch
+    }
+    if {[string trim $current] ne ""} {
+        lappend pairs $current
+    }
 
     foreach pair $pairs {
         set item [string trim $pair]
         if {$item eq ""} {
             continue
         }
-        if {[regexp {"([^"]+)"\s*:\s*"((?:[^"\\]|\\.)*)"} $item -> key raw]} {
+        if {[regexp {"([^"]+)"\s*:\s*"((?:[^"\\]|\\.)*)"}  $item -> key raw]} {
             set val [string map [list "\\\"" "\"" "\\\\" "\\" "\\n" "\n" "\\r" "\r" "\\t" "\t"] $raw]
             dict set result $key $val
             continue
@@ -184,6 +216,25 @@ proc ::open_vivado::dispatch_safe {command args_text} {
                 append info "Top: [get_property TOP [current_fileset]]"
             }
             return $info
+        }
+        "get_clocks" {
+            set clocks [get_clocks -quiet]
+            if {[llength $clocks] == 0} {
+                return ""
+            }
+            set lines {}
+            foreach clk $clocks {
+                set period [get_property PERIOD $clk]
+                set waveform [get_property WAVEFORM $clk]
+                set is_generated [get_property IS_GENERATED $clk]
+                set freq ""
+                if {[string is double -strict $period] && $period > 0} {
+                    set freq [format "%.3f" [expr {1000.0 / $period}]]
+                }
+                lappend lines [format "%s\tperiod=%s\tfrequency_mhz=%s\twaveform=%s\tis_generated=%s" \
+                    $clk $period $freq $waveform $is_generated]
+            }
+            return [join $lines "\n"]
         }
         "get_design_state" {
             if {[current_instance -quiet] ne ""} {
