@@ -138,9 +138,33 @@ All commands work in safe mode (no `--unsafe` flag needed):
 - `report_timing_summary` - Timing summary
 - `report_drc` - Design rule checks
 
+### Report Analysis (AI-Optimized)
+- `analyze_utilization()` - Filtered utilization with warnings
+- `analyze_timing()` - Timing analysis with recommendations
+- `get_build_summary()` - Complete build analysis
+
 ### Bitstream & Checkpoint
 - `generate_bitstream` - Generate bitstream
 - `write_checkpoint` - Write checkpoint
+
+## Report Analysis
+
+The skill includes an intelligent report analyzer that extracts only key information from verbose Vivado reports:
+
+```python
+# Get AI-friendly analysis instead of raw reports
+summary = client.get_build_summary()
+```
+
+**Features:**
+- Filters low-value information
+- Highlights critical metrics
+- Automatic pass/fail detection
+- Resource bottleneck warnings
+- Timing violation recommendations
+- Critical path extraction
+
+See `skills/open-vivado/references/report-analysis.md` for details.
 
 ## Configuration
 

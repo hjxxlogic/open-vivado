@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional
 
 from config_store import ensure_layout, load_config, load_runtime, resolve_config_dir
 from protocol import ProtocolError, build_request, send_jsonl
+from report_analyzer import VivadoReportAnalyzer
 
 
 class VivadoClient:
@@ -19,6 +20,7 @@ class VivadoClient:
         self.paths = ensure_layout(self.config_dir)
         self.config = load_config(self.paths)
         self.runtime = load_runtime(self.paths)
+        self.analyzer = VivadoReportAnalyzer()
 
     def _send(self, command: str, args: Optional[Dict[str, Any]] = None, timeout_ms: Optional[int] = None) -> Dict[str, Any]:
         """Send a safe mode command with JSON arguments."""
@@ -138,6 +140,49 @@ class VivadoClient:
     def write_checkpoint(self, file: str) -> str:
         """Write checkpoint file."""
         return self._send("write_checkpoint", {"file": file})["result"]
+
+    # Report analysis methods
+
+    def analyze_utilization(self, raw_report: Optional[str] = None) -> str:
+        """Analyze utilization report and return key information.
+
+        Args:
+            raw_report: Raw report text. If None, fetches from Vivado.
+
+        Returns:
+            Analyzed report with key metrics only.
+        """
+        if raw_report is None:
+            raw_report = self.report_utilization()
+        return self.analyzer.analyze_synthesis(raw_report)
+
+    def analyze_timing(self, raw_report: Optional[str] = None) -> str:
+        """Analyze timing report and return key information.
+
+        Args:
+            raw_report: Raw report text. If None, fetches from Vivado.
+
+        Returns:
+            Analyzed report with key metrics, critical paths, and recommendations.
+        """
+        if raw_report is None:
+            raw_report = self.report_timing_summary()
+        return self.analyzer.analyze_timing(raw_report)
+
+    def get_build_summary(self) -> str:
+        """Get comprehensive build summary with all key metrics.
+
+        Returns:
+            Complete analysis including utilization, timing, and recommendations.
+        """
+        util_report = self.report_utilization()
+        timing_report = self.report_timing_summary()
+
+        return self.analyzer.analyze_all(
+            synth_report=util_report,
+            impl_report=util_report,
+            timing_report=timing_report
+        )
 
 
 if __name__ == "__main__":

@@ -59,8 +59,35 @@ client.add_constraint_file("/path/to/constraints.xdc")
 client.set_top_module("top_module")
 client.launch_synthesis(jobs=4)
 client.wait_synthesis()
-report = client.report_utilization()
+
+# Get analyzed reports (filtered for AI consumption)
+print(client.analyze_utilization())  # Key metrics only
+print(client.analyze_timing())       # Timing + recommendations
+print(client.get_build_summary())    # Complete analysis
 ```
+
+## Report Analysis
+
+The skill includes an intelligent report analyzer that filters verbose Vivado reports and extracts only key information for AI consumption:
+
+**Features:**
+- Resource utilization with bottleneck warnings
+- Timing analysis with pass/fail status
+- Critical path extraction (top 5)
+- Clock domain summary
+- Automated recommendations for violations
+
+**Usage:**
+```python
+# Automatic analysis
+summary = client.get_build_summary()
+
+# Individual reports
+util = client.analyze_utilization()
+timing = client.analyze_timing()
+```
+
+See [references/report-analysis.md](references/report-analysis.md) for details.
 
 ## Safe Mode Commands
 
