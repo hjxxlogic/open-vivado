@@ -2,72 +2,184 @@
 
 Use these recipes as starting points. Adapt names, paths, parts, and targets to the active design.
 
-## 1) New Project from Scratch
+## 0) Start/Stop Bridge Runtime
 
-1. `create_project(name, path, part)`
-2. `create_source_file(filename, content)`
-3. `create_constraint_file(filename, content)`
-4. `set_top_module(module_name)`
-5. `add_source_file` / `add_constraint_file` if files were created externally
+```bash
+python3 scripts/bridge.py start
+python3 scripts/bridge.py status
+python3 scripts/bridge.py send --command ping
+python3 scripts/bridge.py stop
+```
 
-## 2) Build and Program Device
+## 1) New Project from Scratch (Python API)
 
-1. `run_synthesis()`
-2. `run_implementation()`
-3. `generate_bitstream()`
-4. `open_hardware_manager()`
-5. `connect_hardware_server()`
-6. `list_hardware_targets()` and choose target
-7. `open_hardware_target(target)`
-8. `list_hardware_devices()`
-9. `program_device(device, bitstream)`
+```python
+from vivado_client import VivadoClient
 
-## 3) Timing Closure Loop
+client = VivadoClient()
+client.create_project("my_project", "/path/to/project", "xc7a35tcpg236-1", force=True)
+client.add_source_file("/path/to/design.v")
+client.add_constraint_file("/path/to/constraints.xdc")
+client.set_top_module("top_module")
+```
 
-1. `run_synthesis()`
-2. `report_timing_summary()`
-3. use advanced timing tools to inspect failing paths and clock-domain crossings
-4. adjust RTL/constraints/strategy
-5. `run_implementation()`
-6. `report_timing_summary()` and compare WNS/TNS trend
+## 2) Build and Analyze (Python API)
 
-## 4) Block Design with Zynq
+```python
+client.launch_synthesis(jobs=4)
+client.wait_synthesis()
+client.open_synthesis_run()
 
-1. create block design
-2. add and configure PS and required peripherals
-3. connect interfaces and clocks/resets
-4. run automation and address assignment
-5. validate design
-6. generate output products and wrapper
+# Get reports
+utilization = client.report_utilization()
+timing = client.report_timing_summary()
+drc = client.report_drc()
 
-## 5) Simulation Flow
+print(utilization)
+print(timing)
+```
 
-1. add DUT and testbench sources
-2. compile with xsim mixed-language support
-3. run simulation (sync or async)
-4. probe key signals and inspect JSONL report output
-5. iterate testbench or RTL as needed
+## 3) Implementation and Bitstream (Python API)
 
-## 6) Embedded Bring-Up (XSCT)
+```python
+client.launch_implementation(jobs=4)
+client.wait_implementation()
+client.open_implementation_run()
 
-1. `export_hardware()` to `.xsa`
-2. create platform/BSP/workspace
-3. build application
-4. connect target and download FPGA/software artifacts
-5. run and debug processor side
+# Generate bitstream
+client.generate_bitstream(jobs=4)
+```
 
-## 7) Hardware Debug with ILA/VIO
+## 4) Using CLI Bridge
 
-1. mark debug signals
-2. insert ILA/VIO debug cores
-3. rebuild and program device
-4. arm triggers and capture
-5. read waveforms / probe values
-6. iterate trigger conditions for root-cause isolation
+```bash
+# Create project
+python3 scripts/bridge.py send --command create_project \
+  --args '{"name":"test","path":"/tmp/test","part":"xc7a35tcpg236-1","force":"true"}'
 
-## 8) Non-Project Checkpoint Flow
+# Add files
+python3 scripts/bridge.py send --command add_source_file \
+  --args '{"file":"/path/to/design.v"}'
 
-1. read RTL/VHDL/XDC into in-memory design
-2. run synth/opt/place/phys-opt/route sequence
-3. inspect timing and DRC
-4. write checkpoint and/or bitstream
+python3 scripts/bridge.py send --command add_constraint_file \
+  --args '{"file":"/path/to/constraints.xdc"}'
+
+# Set top
+python3 scripts/bridge.py send --command set_top_module \
+  --args '{"top":"top_module"}'
+
+# Launch synthesis
+python3 scripts/bridge.py send --command launch_synthesis \
+  --args '{"jobs":"4"}' --timeout-ms 120000
+
+# Wait for completion
+python3 scripts/bridge.py send --command wait_synthesis \
+  --timeout-ms 300000
+
+# Get reports
+python3 scripts/bridge.py send --command report_utilization \
+  --timeout-ms 60000
+```
+
+## 5) Timing Closure Loop
+
+```python
+client.launch_synthesis(jobs=4)
+client.wait_synthesis()
+client.open_synthesis_run()
+
+timing = client.report_timing_summary()
+# Analyze WNS/TNS from timing report
+
+# If timing fails, adjust constraints or RTL
+# Then re-run synthesis
+
+client.launch_implementation(jobs=4)
+client.wait_implementation()
+client.open_implementation_run()
+
+timing = client.report_timing_summary()
+# Verify WNS >= 0, TNS = 0
+```
+
+## 6) Project Info and Status
+
+```python
+# Get project information
+info = client.get_project_info()
+print(info)
+
+# List files
+sources = client.list_source_files()
+constraints = client.list_constraint_files()
+
+# Check synthesis status
+status = client.get_synthesis_status()
+print(status)
+
+# Check implementation status
+status = client.get_implementation_status()
+print(status)
+```
+
+## 7) Checkpoint Management
+
+```python
+# Write checkpoint after synthesis
+client.open_synthesis_run()
+client.write_checkpoint("/path/to/synth.dcp")
+
+# Write checkpoint after implementation
+client.open_implementation_run()
+client.write_checkpoint("/path/to/impl.dcp")
+```
+
+## 8) Complete Flow Example
+
+```python
+from vivado_client import VivadoClient
+
+def complete_fpga_flow():
+    client = VivadoClient()
+
+    # Setup
+    client.create_project("led_blink", "/tmp/led_blink", "xc7a35tcpg236-1", force=True)
+    client.add_source_file("/path/to/led_blink.v")
+    client.add_constraint_file("/path/to/constraints.xdc")
+    client.set_top_module("led_blink")
+
+    # Synthesis
+    print("Running synthesis...")
+    client.launch_synthesis(jobs=4)
+    result = client.wait_synthesis()
+    print(result)
+
+    client.open_synthesis_run()
+    print(client.report_utilization())
+
+    # Implementation
+    print("Running implementation...")
+    client.launch_implementation(jobs=4)
+    result = client.wait_implementation()
+    print(result)
+
+    client.open_implementation_run()
+    print(client.report_timing_summary())
+
+    # Bitstream
+    print("Generating bitstream...")
+    client.generate_bitstream(jobs=4)
+
+    print("Flow complete!")
+
+if __name__ == "__main__":
+    complete_fpga_flow()
+```
+
+## Notes
+
+- All Python API commands use safe mode (no unsafe flag needed)
+- Commands return structured results or raise exceptions on error
+- Timeout values can be adjusted for large designs
+- Use `force=True` when recreating existing projects
+- Check synthesis/implementation status before opening runs

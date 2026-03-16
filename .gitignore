@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Vivado
+*.jou
+*.log
+*.str
+*.xpr.lock
+
+# Config
+.config/
+
+# Temp directory
+temp/

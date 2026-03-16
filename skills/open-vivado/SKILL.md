@@ -9,6 +9,26 @@ Use this skill for Vivado-centric FPGA workflows that need structured, tool-driv
 
 Keep this file lightweight. Load reference files only when needed.
 
+## Runtime Mode
+
+This skill ships a local bridge prototype under `scripts/`:
+
+- Python launcher/client: `scripts/bridge.py`
+- Vivado Tcl server: `scripts/vivado_socket_server.tcl`
+- Python client API: `scripts/vivado_client.py`
+- Protocol: JSON line request/response over localhost socket
+
+Default config directory:
+
+- `~/.config/open-vivado/config.json`
+- `~/.config/open-vivado/runtime.json`
+- `~/.config/open-vivado/logs/bridge.log`
+
+Platform behavior:
+
+- Linux: system Python; Vivado from `XILINX_VIVADO` or `/opt` auto-discovery.
+- Windows: Vivado from `XILINX_VIVADO`; Python uses Vivado-bundled Python (auto-detect or `--python-bin`).
+
 ## Workflow
 
 1. Confirm Vivado context is available and reachable by the automation layer.
@@ -19,6 +39,62 @@ Keep this file lightweight. Load reference files only when needed.
 4. Run synthesis/implementation/bitstream as needed.
 5. Analyze timing/utilization/DRC and iterate.
 6. Continue with simulation, block design, embedded flow, or hardware debug.
+
+Bridge quick start:
+
+1. `python3 scripts/bridge.py start`
+2. `python3 scripts/bridge.py send --command ping`
+3. `python3 scripts/bridge.py send --command get_version`
+4. `python3 scripts/bridge.py stop`
+
+Python API usage:
+
+```python
+from vivado_client import VivadoClient
+
+client = VivadoClient()
+client.create_project("my_proj", "/path/to/proj", "xc7a35tcpg236-1", force=True)
+client.add_source_file("/path/to/design.v")
+client.add_constraint_file("/path/to/constraints.xdc")
+client.set_top_module("top_module")
+client.launch_synthesis(jobs=4)
+client.wait_synthesis()
+report = client.report_utilization()
+```
+
+## Safe Mode Commands
+
+All commands below work in safe mode (no `--unsafe` flag needed):
+
+**Project Management:**
+- `create_project` - Create new project with name, path, part
+- `open_project` - Open existing .xpr
+- `close_project` - Close current project
+- `get_project_info` - Query project metadata
+- `add_source_file` - Add HDL source
+- `add_constraint_file` - Add XDC constraints
+- `set_top_module` - Set top module
+- `list_source_files` - List project sources
+- `list_constraint_files` - List project constraints
+
+**Synthesis & Implementation:**
+- `launch_synthesis` - Start synthesis run
+- `wait_synthesis` - Wait for synthesis completion
+- `get_synthesis_status` - Check synthesis status
+- `open_synthesis_run` - Open synthesis results
+- `launch_implementation` - Start implementation run
+- `wait_implementation` - Wait for implementation completion
+- `get_implementation_status` - Check implementation status
+- `open_implementation_run` - Open implementation results
+
+**Reports & Analysis:**
+- `report_utilization` - LUT/FF/BRAM/DSP usage
+- `report_timing_summary` - WNS/TNS/WHS/THS
+- `report_drc` - Design rule checks
+
+**Bitstream & Checkpoint:**
+- `generate_bitstream` - Generate .bit file
+- `write_checkpoint` - Write design checkpoint
 
 ## References
 

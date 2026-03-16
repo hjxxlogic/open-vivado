@@ -1,0 +1,384 @@
+# open-vivado Tcl socket server for Vivado -init startup.
+
+namespace eval ::open_vivado {
+    variable host "127.0.0.1"
+    variable port 9999
+    variable unsafe_enabled 0
+    variable server_sock ""
+    variable allowed_heads {
+        version
+        get_projects
+        current_project
+        open_project
+        close_project
+        create_project
+        add_files
+        remove_files
+        update_compile_order
+        synth_design
+        launch_runs
+        wait_on_run
+        open_run
+        report_timing_summary
+        report_utilization
+        report_drc
+        write_bitstream
+        write_checkpoint
+        read_verilog
+        read_vhdl
+        read_xdc
+    }
+}
+
+proc ::open_vivado::log {msg} {
+    set ts [clock format [clock seconds] -format "%Y-%m-%d %H:%M:%S"]
+    puts "$ts \[open-vivado\] $msg"
+}
+
+proc ::open_vivado::json_escape {s} {
+    set out $s
+    set out [string map [list "\\" "\\\\" "\"" "\\\"" "\n" "\\n" "\r" "\\r" "\t" "\\t"] $out]
+    return $out
+}
+
+proc ::open_vivado::json_get_string {json key} {
+    # Match "key":"value" where value can contain escaped quotes
+    # Use non-greedy matching and handle escaped characters
+    set pattern [format {"%s"\s*:\s*"((?:[^"\\]|\\.)*)"} $key]
+    if {[regexp -- $pattern $json -> raw]} {
+        # Unescape the string
+        return [string map [list "\\\"" "\"" "\\\\" "\\" "\\n" "\n" "\\r" "\r" "\\t" "\t"] $raw]
+    }
+    return ""
+}
+
+proc ::open_vivado::json_get_number {json key defaultValue} {
+    set pattern [format {"%s"[ \t\r\n]*:[ \t\r\n]*(-?[0-9]+)} $key]
+    if {[regexp -- $pattern $json -> raw]} {
+        return $raw
+    }
+    return $defaultValue
+}
+
+proc ::open_vivado::json_response {id ok result err elapsed_ms} {
+    set rid [::open_vivado::json_escape $id]
+    set rresult [::open_vivado::json_escape $result]
+    set rerr [::open_vivado::json_escape $err]
+    if {$ok} {
+        set ok_json "true"
+    } else {
+        set ok_json "false"
+    }
+    return [format "{\"id\":\"%s\",\"ok\":%s,\"result\":\"%s\",\"error\":\"%s\",\"elapsed_ms\":%d}" \
+        $rid $ok_json $rresult $rerr $elapsed_ms]
+}
+
+proc ::open_vivado::is_head_allowed {head} {
+    variable allowed_heads
+    return [expr {[lsearch -exact $allowed_heads $head] >= 0}]
+}
+
+proc ::open_vivado::parse_json_args {args_text} {
+    # Simple JSON parser for command arguments
+    # Returns a dict with key-value pairs
+    set result [dict create]
+
+    # Remove outer braces if present
+    set json [string trim $args_text]
+    set json [string trim $json "\{\}"]
+
+    # Split by comma (simple approach, doesn't handle nested objects)
+    set pairs [split $json ","]
+
+    foreach pair $pairs {
+        # Match "key":"value" or "key": "value"
+        if {[regexp {"([^"]+)"\s*:\s*"([^"]*)"} $pair -> key val]} {
+            dict set result $key $val
+        }
+    }
+
+    return $result
+}
+
+proc ::open_vivado::dispatch_safe {command args_text} {
+    switch -- $command {
+        "ping" {
+            return "pong"
+        }
+        "get_version" {
+            return [version -short]
+        }
+        "list_safe_heads" {
+            variable allowed_heads
+            return [join $allowed_heads "\n"]
+        }
+        "run_tcl_safe" {
+            set trimmed [string trim $args_text]
+            if {$trimmed eq ""} {
+                error "run_tcl_safe requires Tcl command text in args"
+            }
+            set head [lindex $trimmed 0]
+            if {![::open_vivado::is_head_allowed $head]} {
+                error "safe mode rejected Tcl head '$head'"
+            }
+            return [uplevel #0 $trimmed]
+        }
+        "create_project" {
+            ::open_vivado::log "Raw args_text: $args_text"
+            set args [::open_vivado::parse_json_args $args_text]
+            ::open_vivado::log "Parsed args dict: $args"
+            ::open_vivado::log "Dict size: [dict size $args]"
+
+            if {![dict exists $args name]} {
+                error "Missing required parameter: name"
+            }
+            if {![dict exists $args path]} {
+                error "Missing required parameter: path"
+            }
+            if {![dict exists $args part]} {
+                error "Missing required parameter: part"
+            }
+
+            set name [dict get $args name]
+            set path [dict get $args path]
+            set part [dict get $args part]
+
+            if {[dict exists $args force] && [dict get $args force] eq "true"} {
+                return [create_project $name $path -part $part -force]
+            } else {
+                return [create_project $name $path -part $part]
+            }
+        }
+        "open_project" {
+            set args [::open_vivado::parse_json_args $args_text]
+            set path [dict get $args path]
+            return [open_project $path]
+        }
+        "close_project" {
+            return [close_project]
+        }
+        "get_project_info" {
+            if {[current_project -quiet] eq ""} {
+                return "No project open"
+            }
+            set proj [current_project]
+            set info "Project: $proj\n"
+            append info "Part: [get_property PART [current_project]]\n"
+            append info "Directory: [get_property DIRECTORY [current_project]]\n"
+            if {[get_property TOP [current_fileset]] ne ""} {
+                append info "Top: [get_property TOP [current_fileset]]"
+            }
+            return $info
+        }
+        "add_source_file" {
+            set args [::open_vivado::parse_json_args $args_text]
+            set file [dict get $args file]
+            if {[dict exists $args fileset]} {
+                set fileset [dict get $args fileset]
+                return [add_files -fileset $fileset $file]
+            } else {
+                return [add_files -fileset sources_1 $file]
+            }
+        }
+        "add_constraint_file" {
+            set args [::open_vivado::parse_json_args $args_text]
+            set file [dict get $args file]
+            return [add_files -fileset constrs_1 $file]
+        }
+        "set_top_module" {
+            set args [::open_vivado::parse_json_args $args_text]
+            set top [dict get $args top]
+            set_property top $top [current_fileset]
+            return "Top module set to: $top"
+        }
+        "list_source_files" {
+            set files [get_files -filter {FILE_TYPE == Verilog || FILE_TYPE == SystemVerilog || FILE_TYPE == VHDL}]
+            return [join $files "\n"]
+        }
+        "list_constraint_files" {
+            set files [get_files -of_objects [get_filesets constrs_1]]
+            return [join $files "\n"]
+        }
+        "launch_synthesis" {
+            set args [::open_vivado::parse_json_args $args_text]
+            if {[dict exists $args jobs]} {
+                set jobs [dict get $args jobs]
+                launch_runs synth_1 -jobs $jobs
+            } else {
+                launch_runs synth_1
+            }
+            return "Synthesis launched"
+        }
+        "wait_synthesis" {
+            wait_on_run synth_1
+            set status [get_property STATUS [get_runs synth_1]]
+            set progress [get_property PROGRESS [get_runs synth_1]]
+            return "Status: $status, Progress: $progress"
+        }
+        "get_synthesis_status" {
+            set status [get_property STATUS [get_runs synth_1]]
+            set progress [get_property PROGRESS [get_runs synth_1]]
+            return "Status: $status, Progress: $progress"
+        }
+        "open_synthesis_run" {
+            open_run synth_1
+            return "Synthesis run opened"
+        }
+        "launch_implementation" {
+            set args [::open_vivado::parse_json_args $args_text]
+            if {[dict exists $args jobs]} {
+                set jobs [dict get $args jobs]
+                launch_runs impl_1 -jobs $jobs
+            } else {
+                launch_runs impl_1
+            }
+            return "Implementation launched"
+        }
+        "wait_implementation" {
+            wait_on_run impl_1
+            set status [get_property STATUS [get_runs impl_1]]
+            set progress [get_property PROGRESS [get_runs impl_1]]
+            return "Status: $status, Progress: $progress"
+        }
+        "get_implementation_status" {
+            set status [get_property STATUS [get_runs impl_1]]
+            set progress [get_property PROGRESS [get_runs impl_1]]
+            return "Status: $status, Progress: $progress"
+        }
+        "open_implementation_run" {
+            open_run impl_1
+            return "Implementation run opened"
+        }
+        "report_utilization" {
+            set report [report_utilization -return_string]
+            return $report
+        }
+        "report_timing_summary" {
+            set report [report_timing_summary -return_string]
+            return $report
+        }
+        "report_drc" {
+            set report [report_drc -return_string]
+            return $report
+        }
+        "generate_bitstream" {
+            set args [::open_vivado::parse_json_args $args_text]
+            if {[dict exists $args jobs]} {
+                set jobs [dict get $args jobs]
+                launch_runs impl_1 -to_step write_bitstream -jobs $jobs
+            } else {
+                launch_runs impl_1 -to_step write_bitstream
+            }
+            return "Bitstream generation launched"
+        }
+        "write_checkpoint" {
+            set args [::open_vivado::parse_json_args $args_text]
+            set file [dict get $args file]
+            write_checkpoint $file
+            return "Checkpoint written to: $file"
+        }
+        default {
+            error "unknown safe command '$command'"
+        }
+    }
+}
+
+proc ::open_vivado::dispatch {mode command args_text} {
+    variable unsafe_enabled
+    if {$mode eq "safe"} {
+        return [::open_vivado::dispatch_safe $command $args_text]
+    }
+    if {$mode eq "unsafe"} {
+        if {!$unsafe_enabled} {
+            error "unsafe mode is disabled"
+        }
+        if {$command eq "raw_tcl"} {
+            if {[string trim $args_text] eq ""} {
+                error "raw_tcl requires Tcl command text in args"
+            }
+            return [uplevel #0 $args_text]
+        }
+        if {[string trim $args_text] eq ""} {
+            return [uplevel #0 $command]
+        }
+        return [uplevel #0 [format "%s %s" $command $args_text]]
+    }
+    error "invalid mode '$mode'"
+}
+
+proc ::open_vivado::handle_line {chan line} {
+    set started_ms [clock milliseconds]
+    ::open_vivado::log "Received line: [string range $line 0 200]..."
+
+    set req_id [::open_vivado::json_get_string $line "id"]
+    set mode [::open_vivado::json_get_string $line "mode"]
+    set command [::open_vivado::json_get_string $line "command"]
+    set args_text [::open_vivado::json_get_string $line "args"]
+
+    ::open_vivado::log "Extracted args_text length: [string length $args_text]"
+
+    if {$req_id eq ""} {
+        set req_id "unknown"
+    }
+    if {$mode eq ""} {
+        set mode "safe"
+    }
+
+    set ok 1
+    set result ""
+    set err ""
+    if {[catch {set result [::open_vivado::dispatch $mode $command $args_text]} dispatchErr]} {
+        set ok 0
+        set err $dispatchErr
+    }
+    set elapsed [expr {[clock milliseconds] - $started_ms}]
+    puts $chan [::open_vivado::json_response $req_id $ok $result $err $elapsed]
+    flush $chan
+}
+
+proc ::open_vivado::on_client_readable {chan} {
+    if {[eof $chan]} {
+        catch {close $chan}
+        return
+    }
+    set line ""
+    if {[gets $chan line] < 0} {
+        return
+    }
+    if {[string trim $line] eq ""} {
+        return
+    }
+    ::open_vivado::handle_line $chan $line
+}
+
+proc ::open_vivado::on_accept {chan addr port} {
+    fconfigure $chan -buffering line -translation lf -encoding utf-8
+    fileevent $chan readable [list ::open_vivado::on_client_readable $chan]
+    ::open_vivado::log "Client connected from $addr:$port"
+}
+
+proc ::open_vivado::start {} {
+    variable host
+    variable port
+    variable unsafe_enabled
+    variable server_sock
+
+    if {[info exists ::env(OPEN_VIVADO_HOST)] && $::env(OPEN_VIVADO_HOST) ne ""} {
+        set host $::env(OPEN_VIVADO_HOST)
+    }
+    if {[info exists ::env(OPEN_VIVADO_PORT)] && $::env(OPEN_VIVADO_PORT) ne ""} {
+        set port $::env(OPEN_VIVADO_PORT)
+    }
+    if {[info exists ::env(OPEN_VIVADO_UNSAFE)] && $::env(OPEN_VIVADO_UNSAFE) eq "1"} {
+        set unsafe_enabled 1
+    }
+
+    set server_sock [socket -server ::open_vivado::on_accept -myaddr $host $port]
+    ::open_vivado::log "Socket server listening on $host:$port (unsafe=$unsafe_enabled)"
+}
+
+::open_vivado::start
+
+# Keep Vivado running and process events
+::open_vivado::log "Entering event loop..."
+vwait forever

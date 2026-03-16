@@ -2,154 +2,176 @@
 
 This reference maps the available functional surface for Vivado workflows.
 
+## Bridge Runtime Capabilities
+
+Skill-local bridge scripts provide process and protocol control:
+
+- `scripts/bridge.py start`: launch Vivado with `-source scripts/vivado_socket_server.tcl`.
+- `scripts/bridge.py send`: send JSONL request (safe mode with structured commands).
+- `scripts/bridge.py status`: inspect runtime from `~/.config/open-vivado/runtime.json`.
+- `scripts/bridge.py stop`: stop launched bridge process.
+
+Protocol fields:
+
+- Request: `id`, `mode`, `command`, `args`, `timeout_ms`
+- Response: `id`, `ok`, `result`, `error`, `elapsed_ms`
+
+Execution modes:
+
+- `safe`: structured commands with JSON arguments (recommended).
+- `unsafe`: allow raw Tcl only when started with `--unsafe` (not recommended).
+
+## Python Client API
+
+High-level Python interface (`scripts/vivado_client.py`):
+
+```python
+from vivado_client import VivadoClient
+
+client = VivadoClient()
+```
+
+All methods use safe mode and return structured results.
+
 ## Core Project Management
 
-- `create_project`: create project with `name`, `path`, `part`.
-- `open_project`: open existing `.xpr`.
-- `close_project`: close current project.
-- `get_project_info`: return project metadata and status.
-- `add_source_file`: add HDL source files.
-- `add_constraint_file`: add XDC constraints.
-- `set_top_module`: set top-level module.
-- `list_source_files`: list current source set.
-- `list_constraint_files`: list current constraint set.
-- `remove_file`: remove file from project.
+**Safe mode commands (Python API):**
+
+- `create_project(name, path, part, force=False)`: create project with name, path, part.
+- `open_project(path)`: open existing `.xpr`.
+- `close_project()`: close current project.
+- `get_project_info()`: return project metadata and status.
+- `add_source_file(file, fileset="sources_1")`: add HDL source files.
+- `add_constraint_file(file)`: add XDC constraints.
+- `set_top_module(top)`: set top-level module.
+- `list_source_files()`: list current source set.
+- `list_constraint_files()`: list current constraint set.
+
+**CLI bridge commands:**
+
+```bash
+python3 scripts/bridge.py send --command create_project \
+  --args '{"name":"proj","path":"/path","part":"xc7a35tcpg236-1"}'
+
+python3 scripts/bridge.py send --command add_source_file \
+  --args '{"file":"/path/to/file.v"}'
+```
 
 ## Synthesis and Implementation
 
-- `run_synthesis`: blocking synthesis with extracted errors/slack summary.
-- `get_run_status`: run-state query for synthesis/implementation.
-- `get_synthesis_report`: synthesis utilization summary.
-- `run_implementation`: blocking implementation with extracted errors/slack summary.
-- `generate_bitstream`: generate `.bit`.
-- `export_hardware`: export `.xsa`.
+**Python API:**
+
+- `launch_synthesis(jobs=4)`: launch synthesis run with job count.
+- `wait_synthesis()`: blocking wait for synthesis completion.
+- `get_synthesis_status()`: query synthesis run status.
+- `open_synthesis_run()`: open synthesis results.
+- `launch_implementation(jobs=4)`: launch implementation run.
+- `wait_implementation()`: blocking wait for implementation completion.
+- `get_implementation_status()`: query implementation run status.
+- `open_implementation_run()`: open implementation results.
+
+**CLI bridge:**
+
+```bash
+python3 scripts/bridge.py send --command launch_synthesis \
+  --args '{"jobs":"4"}' --timeout-ms 120000
+
+python3 scripts/bridge.py send --command wait_synthesis \
+  --timeout-ms 300000
+```
 
 ## Reports and Analysis
 
-Basic reports:
-- `report_utilization`: LUT/FF/BRAM/DSP usage.
-- `report_timing_summary`: WNS/TNS/WHS/THS.
-- `report_drc`: design rule checks.
+**Python API:**
 
-Advanced analysis categories:
-- detailed timing and worst-path analysis
-- critical-path decomposition
-- clock-domain and datapath delay analysis
-- filtered timing exploration
-- power/methodology/I-O/CDC/congestion/route status reports
-- clock network and utilization reports
-- high-fanout, pulse-width, and QoR guidance
+- `report_utilization()`: LUT/FF/BRAM/DSP usage report.
+- `report_timing_summary()`: WNS/TNS/WHS/THS summary.
+- `report_drc()`: design rule checks.
 
-## Constraints
+**CLI bridge:**
 
-Basic:
-- `create_clock_constraint`: define primary clocks.
-- `create_io_constraint`: pin assignment and I/O standard.
-- `get_all_clocks`: list clocks.
-- `get_clock_info`: clock attributes and source.
-- `save_constraints`: write XDC.
+```bash
+python3 scripts/bridge.py send --command report_utilization \
+  --timeout-ms 60000
+```
 
-Advanced categories:
-- false-path and multicycle constraints
-- input/output delay constraints
-- generated clocks and clock groups
-- max/min delays and uncertainty
-- data checks and bus skew constraints
+All reports return full text output that can be parsed or displayed.
 
-## File Operations
+## Bitstream and Checkpoint
 
-Basic:
-- `create_source_file`
-- `create_constraint_file`
-- `read_file`
-- `read_file_lines`
-- `list_all_files`
-- `append_to_file`
+**Python API:**
 
-Additional file tooling:
-- testbench creation
-- file update/delete
-- find and replace
+- `generate_bitstream(jobs=4)`: generate `.bit` file.
+- `write_checkpoint(file)`: write design checkpoint to `.dcp`.
 
-## Device Programming
+**CLI bridge:**
 
-- `open_hardware_manager`
-- `connect_hardware_server`
-- `list_hardware_targets`
-- `open_hardware_target`
-- `list_hardware_devices`
-- `program_device`
-- `disconnect_hardware`
+```bash
+python3 scripts/bridge.py send --command generate_bitstream \
+  --args '{"jobs":"4"}' --timeout-ms 300000
 
-## IP Configuration
+python3 scripts/bridge.py send --command write_checkpoint \
+  --args '{"file":"/path/to/checkpoint.dcp"}'
+```
 
-Supported capability families include:
-- Clocking Wizard (single/multi/advanced)
-- FIFO Generator and AXI-Stream FIFO
-- Block Memory and Distributed Memory
-- generic IP catalog operations
+## Platform Support
 
-## Block Design
+**Linux:**
+- Auto-discovers Vivado from `XILINX_VIVADO` environment variable
+- Fallback search in `/opt/vivado`, `/opt/*/bin/vivado`, `/opt/*/*/bin/vivado`
+- Validates executable permissions
+- Uses system Python 3
 
-Block design capabilities include:
-- create/manage block designs
-- add/connect/configure IP blocks
-- manage ports and interfaces
-- run automation and address mapping
-- generate outputs and wrappers
+**Windows:**
+- Requires `XILINX_VIVADO` environment variable
+- Uses Vivado-bundled Python (auto-detected or via `--python-bin`)
+- Supports `.bat` launcher scripts
 
-IP families include:
-- Zynq PS7
-- ZynqMP MPSoC
-- AXI peripherals (GPIO/UART/Timer/DMA/VDMA/IIC/SPI/BRAM/Interconnect/SmartConnect/converters)
-- utility IPs (Clocking Wizard/Concat/Slice/Vector Logic/Buffers/Constants/Proc Sys Reset)
-- debug IPs (ILA/System ILA/VIO)
-- PCIe XDMA
-- AXI VIP
+**WSL:**
+- Detected as Linux
+- Can access Windows Vivado installations via `/mnt/c/...` paths
+- Requires proper path configuration
 
-## Simulation
+## Configuration
 
-- xsim compile for mixed-language designs
-- simulation run and async run modes
-- signal probing support
-- structured JSONL simulation reporting
+Default config location: `~/.config/open-vivado/`
 
-## Linting and Code Quality
+**config.json:**
+```json
+{
+  "host": "127.0.0.1",
+  "port": null,
+  "timeout_ms": 15000,
+  "unsafe_enabled": false
+}
+```
 
-Coverage includes:
-- syntax and methodology checks
-- coding-style checks
-- CDC checks
-- async reset and FSM checks
-- latch detection
-- compile-order validation
-- waivers and severity tuning
+**runtime.json** (auto-generated):
+```json
+{
+  "pid": 12345,
+  "host": "127.0.0.1",
+  "port": 54321,
+  "unsafe_enabled": false,
+  "timeout_ms": 30000,
+  "vivado_bin": "/opt/vivado/Vivado/2024.2/bin/vivado",
+  "started_at": 1773629394,
+  "ready": true
+}
+```
 
-## Debug Core Insertion and Runtime Debug
+## Advanced Features (Future)
 
-Insertion:
-- mark debug nets
-- insert ILA/VIO cores
-- configure debug probes
-- implement debug cores
+The following capabilities are documented but not yet implemented in safe mode:
 
-Runtime debug:
-- JTAG-AXI register access and burst transfer
-- ILA trigger/capture/waveform readback
-- VIO input read and output drive
+- Constraints (false paths, multicycle, I/O delays, clock groups)
+- Device Programming (hardware manager, JTAG operations)
+- IP Configuration (Clocking Wizard, FIFO, Block Memory)
+- Block Design (Zynq PS, AXI peripherals, automation)
+- Simulation (xsim compile, run, probe)
+- Linting and Code Quality
+- Debug Core Insertion (ILA/VIO)
+- Embedded Development (XSCT)
+- Non-Project Flow
 
-## Embedded Development (XSCT)
-
-Capabilities include:
-- workspace/platform/BSP management
-- application build flow
-- FPGA and software download
-- processor debugging (breakpoint/step/backtrace/variables)
-- memory/register/JTAG operations
-- hardware info queries
-- serial/UART communication
-
-## Non-Project Flow and Tcl Execution
-
-- Non-project checkpoint/in-memory flow with read RTL/XDC, synth/opt/place/phys-opt/route, and bitstream/checkpoint write.
-- Custom Tcl execution in project and block-design contexts.
+These features can be accessed via unsafe mode with raw Tcl commands until safe mode implementations are added.
